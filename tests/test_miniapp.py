@@ -469,6 +469,13 @@ class AgentQuietnessTests(unittest.TestCase):
         # Round 1: tries 1 (fails) & 2; Round 2 (t=115): skips 1, tries 2; Round 3 (t=170): retries 1 & 2.
         self.assertEqual(calls, [1, 2, 2, 1, 2])
 
+    def test_poll_pause_extends_interval_in_fullscreen(self):
+        with patch.multiple(agent, INTERVAL=15, GAME_INTERVAL=75):
+            with patch.object(agent, "_is_fullscreen_active", return_value=False):
+                self.assertEqual(agent._poll_pause(), 15)
+            with patch.object(agent, "_is_fullscreen_active", return_value=True):
+                self.assertEqual(agent._poll_pause(), 75)
+
 
 class BuildAllCurrencyTests(unittest.TestCase):
     def test_archived_months_are_kept_separate_by_currency(self):
@@ -1612,6 +1619,9 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         store.save_state(self.tdb, 123, 2400, 2400, "USD", "Demo", 100)
         self.app = web.Application(client_max_size=22 * 1024 * 1024)
         self.app["db"], self.app["trades"] = self.db, self.tdb
+        self._bg_stack = ExitStack()
+        self._bg_stack.enter_context(patch.object(miniapp.push, "start", new=AsyncMock(return_value=None)))
+        self._bg_stack.enter_context(patch.object(miniapp.push, "stop", new=AsyncMock(return_value=None)))
         miniapp.setup(self.app)
         self.app.router.add_post("/agent/sync", webhook_server.agent_sync)
         self.app.router.add_post("/agent/candles", webhook_server.agent_candles)
@@ -1632,6 +1642,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.client.close()
+        self._bg_stack.close()
         trades._db = None
         self.db.close()
         self.tdb.close()
@@ -3701,7 +3712,9 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(report["summary"]["pct_capital"], expected, places=3)
         totals = bot.account_totals(accounts.load(1)[0])
         self.assertAlmostEqual(totals["roi"], expected)
-        self.assertAlmostEqual(totals["month_pct"], 3.5 if week.month == lastweek.month else 2.1)
+        month_start = bot.period("month")[1]
+        expected_month = (3.5 if lastweek >= month_start else 2.1) if week >= month_start else 0.0
+        self.assertAlmostEqual(totals["month_pct"], expected_month)
         self.assertAlmostEqual(bot.month_growth(123, trades.since_ticket(0)), expected)
 
         store.save_deals(self.tdb, 123, [close(4, lastweek + timedelta(hours=1), 0.07)])
@@ -4486,6 +4499,21 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await post({"host": "nope", "action": "enable"})).status, 404)
         self.assertEqual((await post({"host": "lancaster", "action": "boom"})).status, 400)
         self.assertEqual((await post({"host": "lancaster", "action": "enable"}, uid=2)).status, 403)
+
+    async def test_legacy_tasks_reported_in_service_machines(self):
+        headers = {"X-Token": "agent-test"}
+        r = await self.client.post("/agent/heartbeat", headers=headers, json={
+            "host": "lancaster", "role": "primary", "legacy_tasks": ["TagMarketsKeeper"],
+        })
+        self.assertEqual(r.status, 200)
+        machines = {m["host"]: m for m in miniapp.machine_states(self.db, time.time())}
+        self.assertEqual(machines["lancaster"]["legacy_tasks"], ["TagMarketsKeeper"])
+        r = await self.client.post("/agent/heartbeat", headers=headers, json={
+            "host": "lancaster", "role": "primary", "legacy_tasks": [],
+        })
+        self.assertEqual(r.status, 200)
+        machines = {m["host"]: m for m in miniapp.machine_states(self.db, time.time())}
+        self.assertEqual(machines["lancaster"]["legacy_tasks"], [])
 
     async def test_onboarding_later_is_remembered(self):
         # «Зарегистрируюсь позже» хранится на сервере — выбор не сбрасывается

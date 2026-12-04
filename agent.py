@@ -304,6 +304,8 @@ http = _Net()
 
 
 DISABLED_CHECK_INTERVAL = 60
+LEASE_RECHECK_EVERY = int(os.getenv("LEASE_RECHECK_EVERY", 45))
+GAME_INTERVAL = int(os.getenv("AGENT_GAME_INTERVAL", 75))
 
 
 def claim_terminal(*, discover_adapters: bool = False) -> str:
@@ -316,7 +318,8 @@ def claim_terminal(*, discover_adapters: bool = False) -> str:
     try:
         response = http.post(f"{SERVER}/agent/claim", headers={"X-Token": TOKEN},
                              json={"host": socket.gethostname(), "session": SESSION,
-                                   "role": ROLE}, timeout=15, discover_adapters=discover_adapters)
+                                   "role": ROLE, "legacy_tasks": _legacy_tasks()},
+                             timeout=15, discover_adapters=discover_adapters)
         response.raise_for_status()
         state = response.json()
         if state.get("disabled") is True:
@@ -764,7 +767,8 @@ def send_heartbeat() -> None:
     """
     try:
         http.post(f"{SERVER}/agent/heartbeat",
-                  json={"host": socket.gethostname(), "role": ROLE},
+                  json={"host": socket.gethostname(), "role": ROLE,
+                        "legacy_tasks": _legacy_tasks()},
                   headers={"X-Token": TOKEN}, timeout=15)
     except Exception as e:
         log.warning("не отправил heartbeat: %s", e)
@@ -1125,15 +1129,46 @@ def _find_legacy_scheduled_tasks(tasks_dir: str | None = None) -> list[str]:
     return legacy
 
 
+_legacy_tasks_cache: list[str] | None = None
+
+
+def _legacy_tasks() -> list[str]:
+    global _legacy_tasks_cache
+    if os.name != "nt":
+        return []
+    if _legacy_tasks_cache is None:
+        _legacy_tasks_cache = _find_legacy_scheduled_tasks()
+    return list(_legacy_tasks_cache)
+
+
 def _warn_legacy_scheduled_tasks() -> None:
     if os.name != "nt":
         return
-    legacy = _find_legacy_scheduled_tasks()
+    legacy = _legacy_tasks()
     if legacy:
         log.warning(
             "задачи планировщика %s запускаются через консоль — выполните tools/setup_console_free.ps1",
             ", ".join(legacy),
         )
+
+
+def _is_fullscreen_active() -> bool:
+    """Определяет полноэкранную игру или приложение на Windows (SHQueryUserNotificationState)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        state = wintypes.UINT(0)
+        hr = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
+        return hr == 0 and state.value in (2, 3)   # QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN
+    except Exception:
+        return False
+
+
+def _poll_pause() -> int:
+    """Мягкий игровой режим: растягивает паузу между кругами во время полноэкранной игры."""
+    return max(INTERVAL, GAME_INTERVAL) if _is_fullscreen_active() else INTERVAL
 
 
 def _is_auth_error(exc: Exception) -> bool:
@@ -1296,15 +1331,18 @@ def main():
             continue
 
         ok = False
+        last_claim_at = time.monotonic()
         for acc in accs:
             acc_key = (f"{acc.get('login')}|{acc.get('server') or ''}"
                        if acc.get("login") is not None else acc.get("name", "?"))
             backoff = auth_backoff.get(acc_key)
             if backoff and not acc.get("command") and time.monotonic() < backoff[1]:
                 continue
-            lease_state = claim_terminal()
-            if lease_state != "granted":
-                break
+            if time.monotonic() - last_claim_at >= LEASE_RECHECK_EVERY:
+                lease_state = claim_terminal()
+                if lease_state != "granted":
+                    break
+                last_claim_at = time.monotonic()
             # MT5 может показать окно при обновлении или переподключении.
             trades.hide_terminal()
             try:
@@ -1330,20 +1368,25 @@ def main():
         # символ общий, а терминал сейчас подключён (после collect() выше)
         candle_due = (ok and lease_state == "granted"
                       and (last_candle_sync is None or time.monotonic() - last_candle_sync > CANDLE_SYNC_EVERY))
-        if candle_due and (lease_state := claim_terminal()) == "granted":
-            try:
-                until = trades.clock()
-                # первый круг после запуска — история за 60 дней (столько хранит
-                # сервер), дальше — последние два часа: пропущенное за время,
-                # пока агент стоял, догружается само
-                back = timedelta(hours=2) if candles_backfilled else timedelta(days=60)
-                sent = push_candles(until - back, until)
-                if sent:
-                    candles_backfilled = True   # только если свечи реально ушли
-                    log.info("свечи XAUUSD: отправлено %d новых", sent)
-            except Exception as e:
-                log.warning("не отправил свечи: %s", e)
-            last_candle_sync = time.monotonic()
+        if candle_due:
+            if time.monotonic() - last_claim_at >= LEASE_RECHECK_EVERY:
+                lease_state = claim_terminal()
+                if lease_state == "granted":
+                    last_claim_at = time.monotonic()
+            if lease_state == "granted":
+                try:
+                    until = trades.clock()
+                    # первый круг после запуска — история за 60 дней (столько хранит
+                    # сервер), дальше — последние два часа: пропущенное за время,
+                    # пока агент стоял, догружается само
+                    back = timedelta(hours=2) if candles_backfilled else timedelta(days=60)
+                    sent = push_candles(until - back, until)
+                    if sent:
+                        candles_backfilled = True   # только если свечи реально ушли
+                        log.info("свечи XAUUSD: отправлено %d новых", sent)
+                except Exception as e:
+                    log.warning("не отправил свечи: %s", e)
+                last_candle_sync = time.monotonic()
 
         if lease_state == "disabled":
             log.info("машина выключена в панели управления")
@@ -1359,7 +1402,7 @@ def main():
             _confirm_update_ok()
             update_confirmed = True
 
-        time.sleep(INTERVAL)
+        time.sleep(_poll_pause())
 
 
 if __name__ == "__main__":

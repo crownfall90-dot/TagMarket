@@ -4,6 +4,7 @@ app/build/
 local.properties
 *.keystore
 *.jks
+direct-release.p12
 .idea/
 *.iml
 dist/

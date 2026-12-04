@@ -662,6 +662,12 @@ def _normalize_machine_role(host: str, role: str, db=None) -> str:
     return role if role in ("primary", "standby") else "standby"
 
 
+def _clean_legacy_tasks(raw) -> list[str] | None:
+    if raw is None or not isinstance(raw, list):
+        return None
+    return [x.strip()[:64] for x in raw if isinstance(x, str) and x.strip()][:4]
+
+
 async def agent_heartbeat(request):
     """Машина в резерве отмечается: жива, ждёт молча — она не шлёт agent_sync
     (терминал не опрашивает), и без этого сервер не знал бы её hostname."""
@@ -675,6 +681,9 @@ async def agent_heartbeat(request):
     raw_role = str(data.get("role") or "").strip().lower()
     role = _normalize_machine_role(host, raw_role, db)
     partner.kv_set(db, f"machine_role:{host}", role)
+    legacy = _clean_legacy_tasks(data.get("legacy_tasks"))
+    if legacy is not None:
+        partner.kv_set(db, f"machine_legacy_tasks:{host}", ",".join(legacy))
     return web.json_response({"ok": True, "disabled": coordination.is_disabled(db, host)})
 
 
@@ -957,6 +966,9 @@ async def agent_claim(request):
             raise ValueError("invalid agent identity")
     except (ValueError, TypeError, KeyError):
         raise web.HTTPBadRequest(text="invalid agent identity")
+    legacy = _clean_legacy_tasks(data.get("legacy_tasks"))
+    if legacy is not None:
+        partner.kv_set(request.app["db"], f"machine_legacy_tasks:{host}", ",".join(legacy))
     if coordination.is_disabled(request.app["db"], host):
         # хозяин выключил машину: аренду она не получит, пока её не включат
         partner.kv_set(request.app["db"], f"machine_seen:{host}", utcnow().isoformat())

@@ -1213,7 +1213,8 @@ def machine_states(db, now):
                                    if blocked_why and age is not None and age < 1800 else None),
                     "synced": stamps["machine_sync"] if stamps["machine_sync"] is None
                               else round(stamps["machine_sync"]),
-                    "commit": (partner.kv_get(db, f"machine_commit:{host}") or "")[:7]})
+                    "commit": (partner.kv_get(db, f"machine_commit:{host}") or "")[:7],
+                    "legacy_tasks": [t for t in (partner.kv_get(db, f"machine_legacy_tasks:{host}") or "").split(",") if t]})
     return out
 
 

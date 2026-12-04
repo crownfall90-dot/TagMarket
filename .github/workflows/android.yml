@@ -52,11 +52,22 @@ jobs:
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/upload.jks"
             echo "PLATFORMER_KEYSTORE=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
           fi
+      - name: Ключ прямой сборки APK (если задан в секретах)
+        env:
+          DIRECT_KEYSTORE_B64: ${{ secrets.PLATFORMER_DIRECT_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$DIRECT_KEYSTORE_B64" ]; then
+            echo "$DIRECT_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/direct-release.p12"
+            echo "PLATFORMER_DIRECT_KEYSTORE=$RUNNER_TEMP/direct-release.p12" >> "$GITHUB_ENV"
+          fi
       - name: APK (direct) и AAB для Google Play
         env:
           PLATFORMER_KEYSTORE_PASSWORD: ${{ secrets.PLATFORMER_KEYSTORE_PASSWORD }}
           PLATFORMER_KEY_ALIAS: ${{ secrets.PLATFORMER_KEY_ALIAS }}
           PLATFORMER_KEY_PASSWORD: ${{ secrets.PLATFORMER_KEY_PASSWORD }}
+          PLATFORMER_DIRECT_KEYSTORE_PASSWORD: ${{ secrets.PLATFORMER_DIRECT_KEYSTORE_PASSWORD }}
+          PLATFORMER_DIRECT_KEY_ALIAS: ${{ secrets.PLATFORMER_DIRECT_KEY_ALIAS }}
+          PLATFORMER_DIRECT_KEY_PASSWORD: ${{ secrets.PLATFORMER_DIRECT_KEY_PASSWORD }}
         run: ./gradlew --no-daemon :app:assembleDirectDebug :app:assembleDirectRelease :app:bundlePlayRelease
       - uses: actions/upload-artifact@v4
         with:
