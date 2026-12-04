@@ -367,6 +367,109 @@ class AgentSelfUpdateTests(unittest.TestCase):
             self.assertEqual([p.name for p in Path(tmp).iterdir()], [".env"])
 
 
+class AgentQuietnessTests(unittest.TestCase):
+    def test_update_check_every_default_is_15_minutes(self):
+        self.assertEqual(agent.UPDATE_CHECK_EVERY, 900)
+
+    def test_pythonw_executable_resolves_case_insensitively_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            py_upper = Path(tmp) / "Python.exe"
+            py_upper.write_text("", encoding="utf-8")
+            self.assertEqual(agent._pythonw_executable(str(py_upper)), str(py_upper))
+            pyw = Path(tmp) / "pythonw.exe"
+            pyw.write_text("", encoding="utf-8")
+            self.assertEqual(agent._pythonw_executable(str(py_upper)), str(pyw))
+            self.assertEqual(agent._pythonw_executable(str(pyw)), str(pyw))
+
+    def test_find_legacy_scheduled_tasks_detects_powershell_and_ignores_wscript(self):
+        ns = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+        ps_xml = (
+            f'<?xml version="1.0" encoding="UTF-16"?>'
+            f'<Task xmlns="{ns}"><Actions><Exec>'
+            f'<Command>powershell.exe</Command></Exec></Actions></Task>'
+        )
+        ws_xml = (
+            f'<?xml version="1.0" encoding="UTF-16"?>'
+            f'<Task xmlns="{ns}"><Actions><Exec>'
+            f'<Command>C:\\WINDOWS\\System32\\wscript.exe</Command></Exec></Actions></Task>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "TagMarketsKeeper").write_text(ps_xml, encoding="utf-16")
+            (Path(tmp) / "TagMarketsAgent").write_text(ws_xml, encoding="utf-16")
+            self.assertEqual(agent._find_legacy_scheduled_tasks(tmp), ["TagMarketsKeeper"])
+
+    def test_is_terminal_window_rejects_foreign_terminal_class(self):
+        self.assertFalse(trades._is_terminal_window("SomeTerminalClass", r"C:\Apps\MyTerminal.exe"))
+        self.assertTrue(trades._is_terminal_window("AnyClass", r"D:\MetaTrader5\terminal64.exe"))
+        self.assertFalse(trades._is_terminal_window("Terminal", None))
+        self.assertTrue(trades._is_terminal_window("MetaQuotes::MetaTrader::4.00", None))
+
+    def test_trades_use_does_not_relaunch_when_terminal_already_running(self):
+        fake_mt5 = type("MT5", (), {
+            "account_info": staticmethod(lambda: None),
+            "shutdown": staticmethod(lambda: None),
+            "initialize": staticmethod(lambda **kw: False),
+            "last_error": staticmethod(lambda: (-6, "Terminal: Authorization failed")),
+        })()
+        acc = {"name": "bad", "login": 111, "password": "pw", "server": "Srv"}
+        with patch.multiple(trades, HAS_MT5=True, mt5=fake_mt5, _current=""), \
+             patch.object(trades, "_terminal_running", return_value=True), \
+             patch.object(trades, "_launch") as launch, \
+             patch.object(trades, "hide_terminal"):
+            with self.assertRaises(RuntimeError):
+                trades.use(acc)
+        launch.assert_not_called()
+
+    def test_auth_backoff_skips_failing_account_until_delay_expires(self):
+        self.assertTrue(agent._is_auth_error(RuntimeError("acc: не удалось войти в счёт — (-6, 'Terminal: Authorization failed')")))
+        self.assertFalse(agent._is_auth_error(RuntimeError("network timeout")))
+        self.assertEqual([agent._auth_backoff_delay(i) for i in (1, 2, 3, 4, 5)],
+                         [60.0, 120.0, 240.0, 480.0, 600.0])
+
+        calls = []
+        clock = [100.0]
+
+        def fake_collect(acc):
+            calls.append(acc["login"])
+            if acc["login"] == 1:
+                raise RuntimeError("(-6, 'Terminal: Authorization failed')")
+            return {"login": 2, "deals": [], "balance": 10.0}
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.multiple(agent, TOKEN="agent-test", AUTO_UPDATE=False))
+            stack.enter_context(patch.object(agent, "only_one_copy"))
+            stack.enter_context(patch.object(agent, "_run_quietly"))
+            stack.enter_context(patch.object(agent, "_touch_beat"))
+            stack.enter_context(patch.object(agent, "sync_env"))
+            stack.enter_context(patch.object(agent, "claim_terminal", return_value="granted"))
+            stack.enter_context(patch.object(agent, "fetch_accounts", return_value=[
+                {"name": "bad", "login": 1, "server": "S"},
+                {"name": "good", "login": 2, "server": "S"},
+            ]))
+            stack.enter_context(patch.object(agent.trades, "hide_terminal"))
+            stack.enter_context(patch.object(agent, "collect", side_effect=fake_collect))
+            stack.enter_context(patch.object(agent, "push", return_value=0))
+            stack.enter_context(patch.object(agent, "push_candles", return_value=0))
+            stack.enter_context(patch.object(agent.trades, "clock", return_value=datetime(2026, 12, 4, 3, 0)))
+            stack.enter_context(patch.object(agent.time, "monotonic", side_effect=lambda: clock[0]))
+            sleeps = [0]
+
+            def advance(_secs):
+                sleeps[0] += 1
+                if sleeps[0] == 1:
+                    clock[0] = 115.0     # still inside 60s backoff
+                elif sleeps[0] == 2:
+                    clock[0] = 170.0     # past 60s backoff
+                else:
+                    raise StopIteration
+
+            stack.enter_context(patch.object(agent.time, "sleep", side_effect=advance))
+            with self.assertRaises(StopIteration):
+                agent.main()
+        # Round 1: tries 1 (fails) & 2; Round 2 (t=115): skips 1, tries 2; Round 3 (t=170): retries 1 & 2.
+        self.assertEqual(calls, [1, 2, 2, 1, 2])
+
+
 class BuildAllCurrencyTests(unittest.TestCase):
     def test_archived_months_are_kept_separate_by_currency(self):
         accs = [

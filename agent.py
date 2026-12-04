@@ -40,6 +40,7 @@ import subprocess
 import sys
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -457,10 +458,19 @@ def _reload_config() -> None:
 # секунд без сбоев (подтверждается через сервер, не напрямую между машинами —
 # агенты друг про друга ничего не знают, кроме общего /status).
 AUTO_UPDATE = os.getenv("AUTO_UPDATE", "1") not in ("0", "false", "no")
-UPDATE_CHECK_EVERY = int(os.getenv("UPDATE_CHECK_EVERY", 60))     # раз в 15 минут
+UPDATE_CHECK_EVERY = int(os.getenv("UPDATE_CHECK_EVERY", 900))    # раз в 15 минут
 CANARY_DELAY = int(os.getenv("CANARY_DELAY", 1800))                # 30 минут пробега на standby
 GIT_REMOTE = os.getenv("GIT_REMOTE", "origin")
 GIT_BRANCH = os.getenv("GIT_BRANCH", "main")
+
+
+def _pythonw_executable(executable: str | None = None) -> str:
+    """Находит pythonw.exe рядом с интерпретатором, независимо от регистра."""
+    exe = executable or sys.executable
+    if os.path.basename(exe).lower() == "pythonw.exe":
+        return exe
+    candidate = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    return candidate if os.path.exists(candidate) else exe
 
 
 def _run_git(*args, timeout=30) -> str:
@@ -667,7 +677,7 @@ def _check_and_rollback_bad_update(lock: socket.socket, started_at: datetime | N
     _write_marker(BAD_COMMIT_FILE, current)     # не обновляться на него снова
     try:
         _write_marker(PENDING_COMMIT_FILE, "")   # больше не «в процессе обновления»
-        pythonw = sys.executable.replace("python.exe", "pythonw.exe")
+        pythonw = _pythonw_executable()
         _quiet_popen([pythonw, os.path.join(ROOT, "agent.py")], cwd=ROOT)
     except Exception as e:
         log.error("откатился, но не запустил процесс на старом коде — "
@@ -885,7 +895,7 @@ def _self_update_and_restart(lock: socket.socket, target_commit: str) -> None:
 
     log.info("код обновлён до %s, перезапускаюсь", target_commit[:8])
     try:
-        pythonw = sys.executable.replace("python.exe", "pythonw.exe")
+        pythonw = _pythonw_executable()
         child_env = dict(os.environ, AGENT_RESPAWN_WAIT=str(RESPAWN_WAIT))
         proc = _quiet_popen([pythonw, os.path.join(ROOT, "agent.py")], cwd=ROOT, env=child_env)
     except Exception as e:
@@ -1085,11 +1095,62 @@ def only_one_copy(retry_seconds: float = 0) -> socket.socket:
             time.sleep(0.5)
 
 
+_LEGACY_TASK_SHELLS = frozenset({
+    "powershell.exe", "powershell", "pwsh.exe", "pwsh", "cmd.exe", "cmd",
+})
+AUTH_BACKOFF_BASE = int(os.getenv("AUTH_BACKOFF_BASE", 60))
+AUTH_BACKOFF_MAX = int(os.getenv("AUTH_BACKOFF_MAX", 600))
+
+
+def _find_legacy_scheduled_tasks(tasks_dir: str | None = None) -> list[str]:
+    """Читает XML задач планировщика без запуска powershell/schtasks."""
+    base_dir = tasks_dir or os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"), "System32", "Tasks")
+    legacy: list[str] = []
+    for name in ("TagMarketsAgent", "TagMarketsKeeper"):
+        path = os.path.join(base_dir, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            tree = ET.parse(path)
+        except (OSError, ET.ParseError):
+            continue
+        for elem in tree.iter():
+            if elem.tag == "Command" or elem.tag.endswith("}Command"):
+                cmd = (elem.text or "").strip().strip('"')
+                exe = os.path.basename(cmd.replace("\\", "/")).lower()
+                if exe in _LEGACY_TASK_SHELLS:
+                    legacy.append(name)
+                    break
+    return legacy
+
+
+def _warn_legacy_scheduled_tasks() -> None:
+    if os.name != "nt":
+        return
+    legacy = _find_legacy_scheduled_tasks()
+    if legacy:
+        log.warning(
+            "задачи планировщика %s запускаются через консоль — выполните tools/setup_console_free.ps1",
+            ", ".join(legacy),
+        )
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "authorization failed" in msg or "(-6," in msg
+
+
+def _auth_backoff_delay(failures: int) -> float:
+    return float(min(AUTH_BACKOFF_MAX, AUTH_BACKOFF_BASE * (2 ** min(max(failures - 1, 0), 4))))
+
+
 def _run_quietly() -> None:
     """Самый низкий приоритет для самого агента — он лишь дёргает терминал
     и шлёт HTTP-запросы раз в несколько секунд, процессору пользователя
     это не должно быть заметно вообще, даже под большой нагрузкой."""
     if os.name != "nt":
+        _warn_legacy_scheduled_tasks()
         return
     try:
         import ctypes
@@ -1100,6 +1161,7 @@ def _run_quietly() -> None:
         ctypes.windll.kernel32.SetPriorityClass(h, PROCESS_MODE_BACKGROUND_BEGIN)
     except Exception as e:
         log.warning("не понизил приоритет агента: %s", e)
+    _warn_legacy_scheduled_tasks()
 
 
 # Раньше здесь была пауза опроса терминала на время игры в полноэкранном
@@ -1146,6 +1208,7 @@ def main():
     maintenance_ready = False
     paused = False
     discover_adapters = False
+    auth_backoff: dict[str, tuple[int, float]] = {}
     while True:
         lease_state = claim_terminal(discover_adapters=discover_adapters)
         if lease_state in ("disabled", "unavailable"):
@@ -1234,6 +1297,11 @@ def main():
 
         ok = False
         for acc in accs:
+            acc_key = (f"{acc.get('login')}|{acc.get('server') or ''}"
+                       if acc.get("login") is not None else acc.get("name", "?"))
+            backoff = auth_backoff.get(acc_key)
+            if backoff and not acc.get("command") and time.monotonic() < backoff[1]:
+                continue
             lease_state = claim_terminal()
             if lease_state != "granted":
                 break
@@ -1242,11 +1310,18 @@ def main():
             try:
                 payload = collect(acc)
                 new = push(payload)
+                auth_backoff.pop(acc_key, None)
                 ok = True
                 log.info("%s: отправлено %d сделок, новых %d, баланс %.2f",
                          acc["name"], len(payload["deals"]), new, payload["balance"])
             except Exception as e:
-                log.warning("%s: %s", acc.get("name", "?"), e)
+                if _is_auth_error(e):
+                    fails = auth_backoff.get(acc_key, (0, 0.0))[0] + 1
+                    delay = _auth_backoff_delay(fails)
+                    auth_backoff[acc_key] = (fails, time.monotonic() + delay)
+                    log.warning("%s: %s (пауза %d с)", acc.get("name", "?"), e, int(delay))
+                else:
+                    log.warning("%s: %s", acc.get("name", "?"), e)
 
         if ok:      # хоть один счёт прочитан — терминал жив, отмечаемся для сторожа
             _touch_beat()

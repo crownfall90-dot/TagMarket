@@ -104,8 +104,6 @@ _history_seen: set[str] = set()     # у каких счетов история 
 # в несколько секунд это не заметно на скорости получения данных.
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _IDLE_PRIORITY = 0x00000040 if os.name == "nt" else 0
-_IDLE_IO = 0     # PROCESS_MODE_BACKGROUND_BEGIN — заодно понижает и I/O-приоритет
-_BACKGROUND_MODE = 0x00100000 if os.name == "nt" else 0     # PROCESS_MODE_BACKGROUND_BEGIN
 
 
 def _terminal_running(executable: str = "terminal64.exe") -> bool:
@@ -164,21 +162,29 @@ def _launch(terminal_path: str = TERMINAL) -> None:
     _lower_priority(proc.pid)
     # MT5 может сам показать окно уже после старта: прячем его сразу и
     # повторяем на всём запуске вместо 20 секунд ожидания с окном на экране.
-    deadline = time.monotonic() + 20
+    started = time.monotonic()
+    deadline = started + 20
+    last_hidden: float | None = None
     while proc.poll() is None:
-        hide_terminal(proc.pid)
-        remaining = deadline - time.monotonic()
+        hidden = hide_terminal(proc.pid)
+        now = time.monotonic()
+        if isinstance(hidden, int) and hidden > 0:
+            last_hidden = now
+        if last_hidden is not None and now - started >= 5.0 and now - last_hidden >= 3.0:
+            break
+        remaining = deadline - now
         if remaining <= 0:
             break
-        time.sleep(min(0.25, remaining))
+        time.sleep(min(0.1, remaining))
     hide_terminal(proc.pid)
 
 
 def _lower_priority(pid: int) -> None:
-    """Прижать терминал к минимуму: и CPU-приоритет, и I/O, и память.
+    """Прижать терминал к минимуму по CPU-приоритету.
 
     На случай если сам терминал перевыставит себе приоритет после старта —
-    флаг при запуске такое не гарантирует.
+    флаг при запуске такое не гарантирует. PROCESS_MODE_BACKGROUND_BEGIN
+    по WinAPI работает только для GetCurrentProcess(), не для чужого pid.
     """
     if os.name != "nt":
         return
@@ -190,17 +196,19 @@ def _lower_priority(pid: int) -> None:
             PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if h:
             ctypes.windll.kernel32.SetPriorityClass(h, _IDLE_PRIORITY)
-            # PROCESS_MODE_BACKGROUND_BEGIN: заодно понижает приоритет памяти
-            # и дисковых операций — Windows сам держит процесс в самом
-            # незаметном для системы режиме, максимум, что можно выжать
-            # без риска сломать сам терминал.
-            ctypes.windll.kernel32.SetPriorityClass(h, _BACKGROUND_MODE)
             ctypes.windll.kernel32.CloseHandle(h)
     except Exception:
         pass     # не критично — терминал и так стартовал с пониженным приоритетом
 
 
-def hide_terminal(pid: int = None) -> int:
+def _is_terminal_window(cls_val: str, image_name: str | None, target_exe: str = "terminal64.exe") -> bool:
+    """Опознаёт окно MT5 без риска скрыть чужое окно со словом Terminal в классе."""
+    if image_name:
+        return os.path.basename(image_name.replace("\\", "/")).lower() == target_exe.lower()
+    return "MetaQuotes" in cls_val or "MetaTrader" in cls_val
+
+
+def hide_terminal(pid: int = None, executable: str = "terminal64.exe") -> int:
     """Спрятать окна терминала. Возвращает, сколько окон скрыто.
 
     Флага при запуске мало: MT5 показывает окно сам, уже после старта.
@@ -213,6 +221,23 @@ def hide_terminal(pid: int = None) -> int:
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
     hidden = 0
+    pid_images: dict[int, str | None] = {}
+    target_exe = os.path.basename(executable) or "terminal64.exe"
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    def _image_for_pid(owner_pid: int) -> str | None:
+        if owner_pid in pid_images:
+            return pid_images[owner_pid]
+        image: str | None = None
+        h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, owner_pid)
+        if h:
+            buf = ctypes.create_unicode_buffer(512)
+            size = wintypes.DWORD(512)
+            if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                image = buf.value
+            kernel32.CloseHandle(h)
+        pid_images[owner_pid] = image
+        return image
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def visit(hwnd, _):
@@ -221,23 +246,15 @@ def hide_terminal(pid: int = None) -> int:
             return True
         owner = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if pid is not None and owner.value != pid:
-            return True
-        # опознаём по классу окна: главное окно MT5, диалоги, дочерние окна
-        cls = ctypes.create_unicode_buffer(256)
-        user32.GetClassNameW(hwnd, cls, 256)
-        cls_val = cls.value
-        matches = ("MetaQuotes" in cls_val or "MetaTrader" in cls_val or "Terminal" in cls_val)
-        if not matches and owner.value:
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, owner.value)
-            if h:
-                buf = ctypes.create_unicode_buffer(512)
-                size = wintypes.DWORD(512)
-                if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-                    if "terminal64.exe" in buf.value.lower():
-                        matches = True
-                kernel32.CloseHandle(h)
+        if pid is not None:
+            if owner.value != pid:
+                return True
+            matches = True
+        else:
+            cls = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls, 256)
+            image_name = _image_for_pid(owner.value) if owner.value else None
+            matches = _is_terminal_window(cls.value, image_name, target_exe)
         if matches:
             user32.ShowWindow(hwnd, 0)      # SW_HIDE
             hidden += 1
@@ -304,7 +321,8 @@ def use(acc: dict) -> None:
         _launch(terminal_path)
     ok = start()
     hide_terminal()
-    if not ok:                  # терминал ещё не запущен — поднимаем сами и пробуем снова
+    if not ok and not _terminal_running(terminal_path):
+        # терминал упал или не успел подняться — запускаем и пробуем снова
         _launch(terminal_path)
         ok = start()
         hide_terminal()
