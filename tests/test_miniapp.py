@@ -45,6 +45,7 @@ import live
 import lists
 import projects
 import partner
+import push
 import store
 import trades
 import webhook_server
@@ -476,6 +477,16 @@ class AgentQuietnessTests(unittest.TestCase):
             with patch.object(agent, "_is_fullscreen_active", return_value=True):
                 self.assertEqual(agent._poll_pause(), 75)
 
+    def test_release_on_exit_releases_only_when_holding_lease(self):
+        with patch.object(agent, "release_terminal") as rel:
+            agent._holding_lease = False
+            agent._release_on_exit()
+            rel.assert_not_called()
+            agent._holding_lease = True
+            agent._release_on_exit()
+            rel.assert_called_once()
+            self.assertFalse(agent._holding_lease)
+
 
 class BuildAllCurrencyTests(unittest.TestCase):
     def test_archived_months_are_kept_separate_by_currency(self):
@@ -609,14 +620,16 @@ class FxServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_last_good_survives_restart_and_without_it_service_raises(self):
         db = partner.open_db(":memory:")
+        self.addCleanup(db.close)
         service, _ = make_fx((GOOD, None), (GOOD, None))
         first = await service.get(db)
         restarted, _ = make_fx(ValueError("x"), ValueError("y"))
         snap = await restarted.get(db)
         self.assertEqual((snap["provider"], snap["stale"], snap["updated_at"]), ("cache", True, first["updated_at"]))
         empty, _ = make_fx(ValueError("x"), ValueError("y"))
-        with self.assertRaises(fx.FxUnavailable):
-            await empty.get(partner.open_db(":memory:"))
+        with closing(partner.open_db(":memory:")) as empty_db:
+            with self.assertRaises(fx.FxUnavailable):
+                await empty.get(empty_db)
         partner.kv_set(db, fx.STORE_KEY, '{"rates": {"USD": 0, "RUB": 1}, "updated_at": "2026-10-02T00:00:00+00:00"}')
         with self.assertRaises(fx.FxUnavailable):                    # повреждённый кеш не принимаем
             await make_fx(ValueError("x"), ValueError("y"))[0].get(db)
@@ -648,6 +661,7 @@ class MachineStateTests(unittest.TestCase):
     def test_service_panel_tells_polling_waiting_legacy_and_offline_apart(self):
         from datetime import timezone
         db = partner.open_db(":memory:")
+        self.addCleanup(db.close)
         now = 1_000_000.0
         iso = lambda ago: datetime.fromtimestamp(now - ago, timezone.utc).replace(tzinfo=None).isoformat()
         coordination.claim(db, "main", "m" * 16, "primary", now - 10)
@@ -682,6 +696,7 @@ class MachineStateTests(unittest.TestCase):
     def test_owner_moves_priority_and_switches_a_standby_off(self):
         from datetime import timezone
         db = partner.open_db(":memory:")
+        self.addCleanup(db.close)
         now = 1_000_000.0
         iso = lambda ago: datetime.fromtimestamp(now - ago, timezone.utc).replace(tzinfo=None).isoformat()
         coordination.claim(db, "lancaster", "l" * 16, "primary", now - 10)
@@ -760,6 +775,7 @@ class FormattingTests(unittest.TestCase):
 
     def test_same_second_site_deposits_are_both_kept(self):
         db = partner.open_db(":memory:")
+        self.addCleanup(db.close)
         with patch.object(trades, "clock", return_value=datetime(2026, 9, 1, 12, 0, 0)):
             partner.site_move_add(db, "CU1", "deposit", 100.0)
             partner.site_move_add(db, "CU1", "deposit", 100.0)
@@ -861,7 +877,7 @@ class OneEventOneMessageTests(unittest.IsolatedAsyncioTestCase):
         partner.kv_set(self.db, "mt5_last_ticket:2:123", 1)
         partner.unseen(self.db, "deposit", [{"tx_id": "old"}])     # не первый запуск
         self.app = web.Application()
-        self.app["db"] = self.db
+        self.app[push.DB_KEY] = self.db
         webhook_server.setup_webhook_outbox(self.app)
         self.app.router.add_route("*", "/hook/deposit", webhook_server.on_deposit)
         self.client = TestClient(TestServer(self.app))
@@ -1029,7 +1045,7 @@ class OneEventOneMessageTests(unittest.IsolatedAsyncioTestCase):
         # Reopen the state DB to verify the pending event survives a restart.
         self.db.close()
         self.db = partner.open_db(str(Path(self.tmp.name) / "state.db"))
-        restarted_app = {"db": self.db}
+        restarted_app = {push.DB_KEY: self.db}
         # Make the persisted backoff due without waiting in a test.
         self.db.execute("UPDATE webhook_outbox SET next_attempt_at='2000-01-01T00:00:00+00:00'")
         self.db.commit()
@@ -1060,6 +1076,7 @@ class OneEventOneMessageTests(unittest.IsolatedAsyncioTestCase):
     def test_stored_capital_prefers_local_history_after_withdrawal(self):
         # MONEY-03: вывод капитала не должен перебиваться старым capital_hist
         db = store.open_db(":memory:")
+        self.addCleanup(db.close)
         store.save_state(db, 1001, balance=5000.0, equity=5000.0, currency="USD",
                          server="Tag-Live", capital_hist=10000.0)
         with patch.object(trades, "_store_db", return_value=db),              patch.object(trades, "_login", 1001),              patch.object(trades, "HAS_MT5", False),              patch.object(trades, "_multiplier", 1),              patch.object(trades, "_capital_moves", return_value=7000.0),              patch.object(trades, "archive", return_value=[]):
@@ -1385,21 +1402,20 @@ class GrowthAndRollupTests(unittest.TestCase):
         self.assertNotIn("+0.0", text)      # 35 ÷ 100000 — от сегодняшнего капитала
 
     def test_client_deposit_counter_commits_atomically_with_seen(self):
-        db = partner.open_db(str(Path(self.tmp.name) / "state.db"))
-        row = {"amount": "10", "currency": "USD", "customer_no": "CU9", "tx_id": "t1"}
+        with closing(partner.open_db(str(Path(self.tmp.name) / "state.db"))) as db:
+            row = {"amount": "10", "currency": "USD", "customer_no": "CU9", "tx_id": "t1"}
 
-        def boom(fresh, first_run):
-            partner.fmt_deposit(db, row)
-            raise RuntimeError("очередь не записалась")
+            def boom(fresh, first_run):
+                partner.fmt_deposit(db, row)
+                raise RuntimeError("очередь не записалась")
 
-        with self.assertRaises(RuntimeError):
-            partner.unseen(db, "deposit", [row], on_fresh=boom)
-        self.assertIsNone(partner.kv_get(db, "client_deposits:CU9"))
-        self.assertEqual(db.execute("SELECT COUNT(*) FROM seen").fetchone()[0], 0)
-        partner.unseen(db, "deposit", [row],
-                       on_fresh=lambda fresh, first_run: partner.fmt_deposit(db, row))
-        self.assertEqual(partner.kv_get(db, "client_deposits:CU9"), "10.00")
-        db.close()
+            with self.assertRaises(RuntimeError):
+                partner.unseen(db, "deposit", [row], on_fresh=boom)
+            self.assertIsNone(partner.kv_get(db, "client_deposits:CU9"))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM seen").fetchone()[0], 0)
+            partner.unseen(db, "deposit", [row],
+                           on_fresh=lambda fresh, first_run: partner.fmt_deposit(db, row))
+            self.assertEqual(partner.kv_get(db, "client_deposits:CU9"), "10.00")
 
     def test_rollup_locks_before_reading_and_deletes_only_what_it_read(self):
         store.save_state(self.db, 5, 100, 100, "USD", "Demo")
@@ -1525,6 +1541,7 @@ class BroadcastFormatTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 webhook_server._sync_payload({**base, "deals": [{**row, "position": bad}]})
         db = store.open_db(":memory:")
+        self.addCleanup(db.close)
         store.save_deals(db, 777, [{**row, "position": 42}])
         self.assertEqual(db.execute("SELECT position FROM deals").fetchone()[0], 42)
 
@@ -1534,6 +1551,7 @@ class BroadcastFormatTests(unittest.TestCase):
     def test_same_login_on_another_server_is_rejected(self):
         """DATA-02: не смешивать данные при изменении server у login."""
         db = store.open_db(":memory:")
+        self.addCleanup(db.close)
         store.save_state(db, 500, 10.0, 10.0, "USD", "Broker-A")
         with self.assertRaises(store.ServerMismatchError):
             store.save_state(db, 500, 20.0, 20.0, "USD", "Broker-B")
@@ -1550,6 +1568,7 @@ class BroadcastFormatTests(unittest.TestCase):
         потерю насовсем: ретраев в poll_portal нет.
         """
         db = partner.open_db(":memory:")
+        self.addCleanup(db.close)
         rows = [{"id": "e1", "eventType": "DEPOSIT", "title": "Пополнение", "body": "+5"},
                 {"id": "e2", "eventType": "TRADE_CLOSED", "title": "Сделка",
                  "templateVariables": {"amount": "0.25"}},
@@ -1573,13 +1592,14 @@ class BroadcastFormatTests(unittest.TestCase):
         # а доход, посчитанный ДО падения, назад не возвращается: событие
         # дохода идёт первым, падаем на следующем за ним. Нужна чистая база:
         # _repeat_of_recent помнит отпечатки текстов от прошлого прогона
-        db = partner.open_db(":memory:")
-        partner.unseen(db, "portal", [{"id": "seed"}])
-        asyncio.run(self._poll(db, [rows[1], rows[0]], dead_telegram))
-        still = {r[0] for r in db.execute("SELECT id FROM seen WHERE kind='portal'")}
+        db2 = partner.open_db(":memory:")
+        self.addCleanup(db2.close)
+        partner.unseen(db2, "portal", [{"id": "seed"}])
+        asyncio.run(self._poll(db2, [rows[1], rows[0]], dead_telegram))
+        still = {r[0] for r in db2.execute("SELECT id FROM seen WHERE kind='portal'")}
         self.assertIn("e2", still)          # зачтён — второй раз не придёт
         self.assertNotIn("e1", still)       # не доставлен — вернётся
-        self.assertEqual(float(partner.kv_get(db, f"net_income:{day}", 0) or 0), 0.25)
+        self.assertEqual(float(partner.kv_get(db2, f"net_income:{day}", 0) or 0), 0.25)
 
     @staticmethod
     async def _poll(db, rows, sender):
@@ -1618,7 +1638,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         accounts.add(self.acc)
         store.save_state(self.tdb, 123, 2400, 2400, "USD", "Demo", 100)
         self.app = web.Application(client_max_size=22 * 1024 * 1024)
-        self.app["db"], self.app["trades"] = self.db, self.tdb
+        self.app[push.DB_KEY], self.app[push.TRADES_KEY] = self.db, self.tdb
         self._bg_stack = ExitStack()
         self._bg_stack.enter_context(patch.object(miniapp.push, "start", new=AsyncMock(return_value=None)))
         self._bg_stack.enter_context(patch.object(miniapp.push, "stop", new=AsyncMock(return_value=None)))
@@ -2549,7 +2569,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(goals.months_left(date(2026, 10, 10), date(2026, 10, 22)), 1)
 
     async def test_spend_overview_for_a_year(self):
-        db = self.app["db"]
+        db = self.app[push.DB_KEY]
         on = date(2026, 10, 22)
         spend.save(db, 1, {"title": "Netflix", "amount": 10, "currency": "EUR", "kind": "recurring", "period": "month",
                            "category": "subs", "day": "2026-01-05"})
@@ -2636,7 +2656,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_android_app_signs_in_with_a_code_from_the_bot(self):
         """Приложение для Android: код из бота → токен устройства; он открывает те же разделы и принимает шаги."""
-        db = self.app["db"]
+        db = self.app[push.DB_KEY]
         code = devices.new_code(db, 1)
         self.assertRegex(code, r"^[A-Z2-9]{4}-[A-Z2-9]{4}$")
         r = await self.client.post("/api/device/pair", json={"code": code.lower().replace("-", " "), "name": "Realme"})
@@ -2694,7 +2714,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_push_sends_new_events_to_registered_phones(self):
         """FCM: приложение регистрирует токен, новые события уходят на телефон владельца, история — нет."""
         import push
-        db = self.app["db"]
+        db = self.app[push.DB_KEY]
         code = devices.new_code(db, 1)
         token = (await (await self.client.post("/api/device/pair", json={"code": code})).json())["token"]
         auth = {"Authorization": f"Bearer {token}"}
@@ -2725,7 +2745,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_push_announces_new_app_release_once(self):
         """«Мы обновились»: новая версия в релизе — сообщение на все телефоны, один раз; старый релиз не шлём."""
         import push
-        db = self.app["db"]
+        db = self.app[push.DB_KEY]
         code = devices.new_code(db, 1)
         token = (await (await self.client.post("/api/device/pair", json={"code": code})).json())["token"]
         await self.client.post("/api/device/push", headers={"Authorization": f"Bearer {token}"}, json={"token": "fcm-u"})
@@ -2843,8 +2863,8 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                                                                                    "day": 5})).json()
         self.assertEqual((fixed["kind"], fixed["title"]), ("bonus", "Премия"))
         # уже испорченная запись (тип премия, название «Зарплата») чинится при запуске
-        self.app["db"].execute("UPDATE income_items SET title='Зарплата' WHERE id=?", (item["id"],))
-        income.setup(self.app["db"])
+        self.app[push.DB_KEY].execute("UPDATE income_items SET title='Зарплата' WHERE id=?", (item["id"],))
+        income.setup(self.app[push.DB_KEY])
         self.assertEqual((await (await self.call("GET", "/api/income")).json())["items"][0]["title"], "Премия")
 
     def test_salary_pay_days_clamp_to_month_end_and_never_backfill(self):
@@ -2852,7 +2872,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(income.pay_dates(31, d(2026, 1, 10), d(2026, 3, 5)), [d(2026, 1, 31), d(2026, 2, 28)])
         self.assertEqual(income.next_pay(31, d(2026, 2, 1)), d(2026, 2, 28))
         self.assertEqual(income.next_pay(5, d(2026, 12, 6)), d(2027, 1, 5))
-        db = self.app["db"]
+        db = self.app[push.DB_KEY]
         acc = banks.save_account(db, 7, {"bank": "Приорбанк", "currency": "BYN", "balance": 0})
         item = income.save(db, 7, {"kind": "bonus", "amount": 50, "day": 31, "account_id": acc["id"]})
         db.execute("UPDATE income_items SET since='2026-01-10', credited=NULL WHERE id=?", (item["id"],))
@@ -3855,7 +3875,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shared_account_counts_like_own_and_says_who_issued_it(self):
         # выданный счёт у гостя выглядит как свой: в итогах, обзоре и без онбординга
-        partner.kv_set(self.app["db"], "user_name:1", "Иван Петров")
+        partner.kv_set(self.app[push.DB_KEY], "user_name:1", "Иван Петров")
         accounts.share([123], 1, 2)
         home = await (await self.call("GET", "/api/bootstrap", uid=2)).json()
         observed = next(a for a in home["accounts"] if a["login"] == 123)
@@ -4238,7 +4258,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         accounts.add({**self.acc, "owner":"2", "name":"Independently added",
                       "password":"different-investor-password"})
         after_restart = web.Application()
-        after_restart["db"] = self.db
+        after_restart[push.DB_KEY] = self.db
         miniapp.setup(after_restart)
         self.assertIsNone(accounts.load(2)[0].get("shared_by"))
         response = await self.call("POST", "/api/guests/2", json={"action":"take", "login":123})
@@ -4250,7 +4270,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         partner.kv_set(self.db, "guest_by:2", "1")
         accounts.add({**self.acc, "owner":"2", "name":"Old copy"})
         after_restart = web.Application()
-        after_restart["db"] = self.db
+        after_restart[push.DB_KEY] = self.db
         miniapp.setup(after_restart)
         self.assertEqual(accounts.load(2)[0].get("shared_origin"), "inferred")
         response = await self.call("POST", "/api/guests/2", json={"action":"revoke"})
@@ -4266,7 +4286,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         partner.kv_set(self.db, "guest_by:2", "1")
         accounts.add({**self.acc, "owner":"2", "name":"Old copy"})
         after_restart = web.Application()
-        after_restart["db"] = self.db
+        after_restart[push.DB_KEY] = self.db
         miniapp.setup(after_restart)
         self.assertEqual(accounts.load(2)[0].get("shared_origin"), "inferred")
         accounts.remove_login(self.acc["login"], 1)

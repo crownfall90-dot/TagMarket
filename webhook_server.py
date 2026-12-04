@@ -32,6 +32,7 @@ import accounts
 import partner  # формат событий и дедуп общие с ботом, но без зависимости от MT5
 import store
 import coordination
+from push import DB_KEY, TRADES_KEY
 from account_lock import locked
 
 load_dotenv()
@@ -115,7 +116,7 @@ async def handle(request: web.Request, kind: str, fmt) -> web.Response:
         log.warning("вебхук %s: неверный токен от %s", kind, request.remote)
         raise web.HTTPForbidden(text="bad token")
     row.pop("token", None)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     if kind == "registration":
         # запоминаем ФИО клиента по кабинету здесь, а не только в fmt_lead —
         # депозит того же клиента приходит без имени вовсе (вебхук On Deposit
@@ -291,7 +292,7 @@ async def announce_own(app, own: dict) -> bool:
         return await edit_notification(app, chat, msg, text)
 
     try:
-        result = await partner.announce_once(app["db"], own["cabinet"], own["cents"], own["when"],
+        result = await partner.announce_once(app[DB_KEY], own["cabinet"], own["cents"], own["when"],
                                              "hook", own["exact"], own["text"], own["feed"],
                                              own["chat"], send, edit)
         return result != "failed"
@@ -306,7 +307,7 @@ async def deliver_webhook_outbox(app) -> None:
         lock = asyncio.Lock()
     async with lock:
         while True:
-            items = partner.pending_webhook_deliveries(app["db"], limit=1)
+            items = partner.pending_webhook_deliveries(app[DB_KEY], limit=1)
             if not items:
                 return
             item = items[0]
@@ -322,7 +323,7 @@ async def deliver_webhook_outbox(app) -> None:
             except Exception:
                 log.exception("webhook outbox delivery failed")
                 delivered = False
-            partner.finish_webhook_delivery(app["db"], item["event_key"], delivered)
+            partner.finish_webhook_delivery(app[DB_KEY], item["event_key"], delivered)
 
 
 async def webhook_outbox_worker(app) -> None:
@@ -376,7 +377,7 @@ async def on_registration(request):
 
 
 async def on_deposit(request):
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     return await handle(request, "deposit", lambda row: partner.fmt_deposit(db, row))
 
 
@@ -388,11 +389,11 @@ async def status(request):
     """Состояние бота и синхронизации — читается по HTTPS, поэтому работает
     даже когда SSH до сервера не отвечает."""
     check_token(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     ago = _stamp_age(partner.kv_get(db, "bot_heartbeat"))
     alive = ago is not None and ago < 120       # отметку бот ставит раз в 30 секунд
 
-    trades_db = request.app["trades"]
+    trades_db = request.app[TRADES_KEY]
     row = trades_db.execute("SELECT COUNT(*), MAX(synced) FROM state").fetchone()
     # секунды считаем здесь же, часами сервера с обеих сторон разности —
     # агент сравнивал last_sync (время сервера) со своими часами напрямую,
@@ -483,13 +484,13 @@ async def agent_accounts(request):
     """Список счетов, которые агенту надо опрашивать (с паролями)."""
     check_token(request)
     session = request.headers.get("X-Agent-Session")
-    if coordination.is_disabled(request.app["db"], request.headers.get("X-Agent-Host")):
+    if coordination.is_disabled(request.app[DB_KEY], request.headers.get("X-Agent-Host")):
         return web.json_response([])        # машина выключена хозяином
-    allowed = (coordination.permits(request.app["db"], request.headers.get("X-Agent-Host"), session)
-               if session else coordination.may_poll_anonymously(request.app["db"]))
+    allowed = (coordination.permits(request.app[DB_KEY], request.headers.get("X-Agent-Host"), session)
+               if session else coordination.may_poll_anonymously(request.app[DB_KEY]))
     if not allowed:
         return web.json_response([])
-    db = request.app["trades"]
+    db = request.app[TRADES_KEY]
     return web.json_response([
         {"name": a["name"], "login": a["login"], "password": a["password"],
          "server": a["server"], "multiplier": a.get("multiplier", 1),
@@ -524,7 +525,7 @@ async def agent_role_change(request):
     data = await _agent_json(request)
     host = _agent_host(data.get("host"), required=False) or "неизвестная машина"
     became = data.get("became")     # "active" | "standby"
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     if became == "active":
         if not coordination.authorize(db, host, data.get("session")):
             return web.json_response({"ok": False, "error": "not polling owner"}, status=409)
@@ -552,7 +553,7 @@ async def agent_update_notify(request):
     # (_report_rollback): commit — рабочий, на который вернулся, rollback_from —
     # тот, что не подтвердил себя. Раньше откат читался как «подтянул новый код»
     rolled_back = str(data.get("rollback_from") or "")[:8]
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     if partner.kv_get(db, "update_alerts") != "0":
         who = html.escape(host)
         if rolled_back:
@@ -589,7 +590,7 @@ async def agent_update_report(request):
     # agent_update_status — «%» или «_» в нём совпали бы с чужими записями
     if not host or not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
         return web.json_response({"ok": False}, status=400)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     blocked = str(data.get("blocked") or "").strip()[:120]
     if blocked:
         # причина, по которой машина не может обновиться (грязная рабочая копия,
@@ -642,7 +643,7 @@ def canary_age(db, commit: str) -> float | None:
 async def agent_update_status(request):
     """Можно ли обновляться на этот коммит — и сколько кто-то на нём проработал."""
     check_token(request)
-    age = canary_age(request.app["db"], request.query.get("commit", ""))
+    age = canary_age(request.app[DB_KEY], request.query.get("commit", ""))
     return web.json_response({"canary_age_seconds": round(age) if age is not None else None})
 
 
@@ -676,7 +677,7 @@ async def agent_heartbeat(request):
     host = _agent_host(data.get("host"), required=False)
     if not host:
         return web.json_response({"ok": False}, status=400)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     partner.kv_set(db, f"machine_seen:{host}", utcnow().isoformat())
     raw_role = str(data.get("role") or "").strip().lower()
     role = _normalize_machine_role(host, raw_role, db)
@@ -690,7 +691,7 @@ async def agent_heartbeat(request):
 async def agent_machines_status(request):
     """Кто из известных машин недавно был на связи — для /status и уведомлений."""
     check_token(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     try:
         stale_after = int(request.query.get("stale_after", 60))
     except ValueError:
@@ -815,14 +816,14 @@ async def agent_sync(request):
             raise ValueError("object required")
     except (ValueError, TypeError, KeyError, OverflowError) as e:
         raise web.HTTPBadRequest(text=f"bad payload: {e}")
-    db = request.app["trades"]
+    db = request.app[TRADES_KEY]
     host, session = data.get("host"), data.get("session")
     if (not isinstance(host, str) or not 1 <= len(host) <= 128
             or (session is not None and (not isinstance(session, str) or not 16 <= len(session) <= 128))):
         raise web.HTTPBadRequest(text="invalid agent identity")
-    if coordination.is_disabled(request.app["db"], host):
+    if coordination.is_disabled(request.app[DB_KEY], host):
         raise web.HTTPConflict(text="machine disabled by owner")
-    if not coordination.authorize(request.app["db"], host, session):
+    if not coordination.authorize(request.app[DB_KEY], host, session):
         raise web.HTTPConflict(text="polling lease lost")
     try:
         login, state, deals, command_done, command_id = _sync_payload(data)
@@ -882,7 +883,7 @@ async def agent_sync(request):
         # новые сделки — у владельцев счёта (и гостей с копией) TagMarket обновится сразу
         try:
             import live
-            live.bump(request.app["db"], {str(a.get("owner")) for a in accounts.load()
+            live.bump(request.app[DB_KEY], {str(a.get("owner")) for a in accounts.load()
                                           if int(a.get("login", -1)) == login}, "tagmarket")
         except Exception:
             log.exception("не отметил обновление TagMarket для живой синхронизации")
@@ -891,18 +892,18 @@ async def agent_sync(request):
     if host:
         # какая машина реально опрашивает терминал прямо сейчас — для
         # /agent/machines_status и machines_watchdog в bot.py. ВАЖНО: kv-таблица
-        # живёт в app["db"] (partner.open_db), а не в app["trades"] (store.open_db,
+        # живёт в app[DB_KEY] (partner.open_db), а не в app[TRADES_KEY] (store.open_db,
         # только сделки/состояние счетов, без таблицы kv вообще) — локальная
         # `db` выше в этой функции указывает на trades, использовать её здесь
         # означало бы падать с "no such table: kv" на каждый вызов с host
-        kvdb = request.app["db"]
+        kvdb = request.app[DB_KEY]
         partner.kv_set(kvdb, "active_machine", host)
         partner.kv_set(kvdb, f"machine_seen:{host}", utcnow().isoformat())
         partner.kv_set(kvdb, f"machine_sync:{host}", utcnow().isoformat())
         raw_role = str(data.get("role") or "").strip().lower()
         role = _normalize_machine_role(host, raw_role, kvdb)
         partner.kv_set(kvdb, f"machine_role:{host}", role)
-    coordination.renew(request.app["db"], data.get("host"), data.get("session"))
+    coordination.renew(request.app[DB_KEY], data.get("host"), data.get("session"))
     return web.json_response({"ok": True, "new": new})
 
 
@@ -935,7 +936,7 @@ async def agent_candles(request):
             session = data.get("session")
             if not isinstance(session, str) or not 16 <= len(session) <= 128:
                 raise ValueError("invalid agent identity")
-            control_db = request.app["db"]
+            control_db = request.app[DB_KEY]
             if coordination.is_disabled(control_db, host) or not coordination.permits(control_db, host, session):
                 raise web.HTTPConflict(text="polling lease lost")
         rows = data.get("candles")
@@ -944,7 +945,7 @@ async def agent_candles(request):
         candles = [_candle_row(r) for r in rows]
     except (ValueError, TypeError, KeyError, OverflowError) as e:
         raise web.HTTPBadRequest(text=f"bad payload: {e}")
-    db = request.app["trades"]
+    db = request.app[TRADES_KEY]
     try:
         new = store.save_candles(db, candles)
         store.trim_candles(db, commit=False)
@@ -968,18 +969,18 @@ async def agent_claim(request):
         raise web.HTTPBadRequest(text="invalid agent identity")
     legacy = _clean_legacy_tasks(data.get("legacy_tasks"))
     if legacy is not None:
-        partner.kv_set(request.app["db"], f"machine_legacy_tasks:{host}", ",".join(legacy))
-    if coordination.is_disabled(request.app["db"], host):
+        partner.kv_set(request.app[DB_KEY], f"machine_legacy_tasks:{host}", ",".join(legacy))
+    if coordination.is_disabled(request.app[DB_KEY], host):
         # хозяин выключил машину: аренду она не получит, пока её не включат
-        partner.kv_set(request.app["db"], f"machine_seen:{host}", utcnow().isoformat())
+        partner.kv_set(request.app[DB_KEY], f"machine_seen:{host}", utcnow().isoformat())
         return web.json_response({"granted": False, "owner": None, "ttl": coordination.TTL,
                                   "retry_after": 60, "disabled": True})
-    role = _normalize_machine_role(host, role, request.app["db"])
-    result = coordination.claim(request.app["db"], host, session, role)
+    role = _normalize_machine_role(host, role, request.app[DB_KEY])
+    result = coordination.claim(request.app[DB_KEY], host, session, role)
     # машина, которая умеет просить аренду, — на актуальном коде; по отсутствию
     # этой отметки панель сервиса отличает резерв на старом коде, который
     # заменить основную не сможет
-    partner.kv_set(request.app["db"], f"machine_claim:{host}", utcnow().isoformat())
+    partner.kv_set(request.app[DB_KEY], f"machine_claim:{host}", utcnow().isoformat())
     return web.json_response(result)
 
 
@@ -993,7 +994,7 @@ async def agent_release(request):
             raise ValueError("invalid agent identity")
     except (ValueError, TypeError, KeyError):
         raise web.HTTPBadRequest(text="invalid agent identity")
-    coordination.release(request.app["db"], host, session)
+    coordination.release(request.app[DB_KEY], host, session)
     return web.json_response({"ok": True})
 
 
@@ -1006,12 +1007,12 @@ async def main():
     # leave a small multipart overhead margin here.
     app = web.Application(client_max_size=22 * 1024 * 1024)
     setup_webhook_outbox(app)
-    app["db"] = partner.open_db()
+    app[DB_KEY] = partner.open_db()
     # Telegram недоступен с сервера напрямую (Москва) — тот же прокси, что у бота.
     # Без него вебхуки исправно приходили, а сообщения молча не доставлялись
     app["proxy"] = os.getenv("TELEGRAM_PROXY", "").split(",")[0].strip() or None
     app["tg"] = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
-    app["trades"] = store.open_db()
+    app[TRADES_KEY] = store.open_db()
     import miniapp
     miniapp.setup(app)
     app.router.add_route("*", "/hook/registration", on_registration)

@@ -25,6 +25,13 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from aiohttp import web
+
+DB_KEY = web.AppKey("db", object)
+TRADES_KEY = web.AppKey("trades", object)
+PUSH_TASK_KEY = web.AppKey("push_task", asyncio.Task)
+PUSH_RELEASE_TASK_KEY = web.AppKey("push_release_task", asyncio.Task)
+
 log = logging.getLogger("push")
 SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 EVERY = 3                    # секунд между проверками новых событий
@@ -238,7 +245,7 @@ async def announce_release(db) -> int:
 
 async def release_loop(app):
     """Проверка нового релиза приложения, пока работает сервер."""
-    db = app["db"]
+    db = app[DB_KEY]
     while True:
         try:
             await announce_release(db)
@@ -251,7 +258,7 @@ async def release_loop(app):
 
 async def loop(app):
     """Фоновая рассылка, пока работает сервер."""
-    db = app["db"]
+    db = app[DB_KEY]
     while True:
         try:
             await deliver(db)
@@ -263,12 +270,12 @@ async def loop(app):
 
 
 async def start(app):
-    app["push_task"] = asyncio.create_task(loop(app))
-    app["push_release_task"] = asyncio.create_task(release_loop(app))
+    app[PUSH_TASK_KEY] = asyncio.create_task(loop(app))
+    app[PUSH_RELEASE_TASK_KEY] = asyncio.create_task(release_loop(app))
 
 
 async def stop(app):
-    for key in ("push_task", "push_release_task"):
+    for key in (PUSH_TASK_KEY, PUSH_RELEASE_TASK_KEY):
         task = app.get(key)
         if task:
             task.cancel()

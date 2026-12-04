@@ -3,9 +3,11 @@
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 $wscript = Join-Path $env:WINDIR 'System32\wscript.exe'
-$launchers = @{
-    TagMarketsAgent = 'run_agent.vbs'
-    TagMarketsKeeper = 'run_keeper.vbs'
+$launcher = Join-Path $PSScriptRoot 'run_agent.vbs'
+if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw "Файл не найден: $launcher" }
+$taskArgs = @{
+    TagMarketsAgent = '//B //NoLogo "{0}"' -f $launcher
+    TagMarketsKeeper = '//B //NoLogo "{0}" /watch' -f $launcher
 }
 
 foreach ($name in @('TagMarketsAgent', 'TagMarketsKeeper')) {
@@ -14,16 +16,14 @@ foreach ($name in @('TagMarketsAgent', 'TagMarketsKeeper')) {
         if ($name -eq 'TagMarketsAgent') { throw "Задача $name не найдена." }
         continue
     }
-    $launcher = Join-Path $PSScriptRoot $launchers[$name]
-    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw "Файл не найден: $launcher" }
+    $arguments = $taskArgs[$name]
     $current = $task.Actions
     if ($current.Count -eq 1 -and (Split-Path -Leaf $current[0].Execute) -ieq 'wscript.exe' -and
-        $current[0].Arguments.TrimEnd().EndsWith(('"{0}"' -f $launcher), [StringComparison]::OrdinalIgnoreCase)) {
+        $current[0].Arguments.Trim() -ieq $arguments) {
         Write-Output "$name уже запускается через WScript."
         continue
     }
-    $arguments = '//B //NoLogo "{0}"' -f $launcher
     $action = New-ScheduledTaskAction -Execute $wscript -Argument $arguments -WorkingDirectory $project
     Set-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Action $action | Out-Null
-    Write-Output "$name → $launcher"
+    Write-Output "$name → $arguments"
 }

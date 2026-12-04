@@ -24,6 +24,7 @@ from urllib.parse import parse_qsl
 from account_lock import locked
 
 from aiohttp import web
+UID_KEY = web.RequestKey("uid", int) if hasattr(web, "RequestKey") else "uid"
 import lean  # noqa: F401  — до aiogram: схемы типов строятся лениво (−100 МБ)
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramForbiddenError
@@ -35,6 +36,7 @@ import activity
 import banks
 import devices
 import push
+from push import DB_KEY, TRADES_KEY
 import bot as logic
 import coordination
 import friends
@@ -166,7 +168,7 @@ def device_token(request):
 
 
 def authorize(request):
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     token = device_token(request)
     if token:
         # приложение для Android: устройство привязано кодом из бота (/app)
@@ -195,7 +197,7 @@ def authorize(request):
         _rates.popitem(last=False)
     if count >= 120:
         raise web.HTTPTooManyRequests(text="Слишком много запросов. Подождите минуту")
-    request["uid"] = uid
+    request[UID_KEY] = uid
     return uid, user
 
 
@@ -320,11 +322,11 @@ def public_account(acc, db):
 
 async def bootstrap(request):
     uid, user = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     name = " ".join(str(user.get(k) or "").strip() for k in ("first_name", "last_name")).strip()[:64]
     if name and partner.kv_get(db, f"user_name:{uid}") != name:
         partner.kv_set(db, f"user_name:{uid}", name)
-    items = [public_account(a, request.app["trades"]) for a in accounts.dedup(accounts.load(uid))]
+    items = [public_account(a, request.app[TRADES_KEY]) for a in accounts.dedup(accounts.load(uid))]
     currencies = {a["totals"]["cur"].upper() for a in items
                   if a["totals"]}
     project_currencies = {p[0] for p in db.execute("SELECT currency FROM projects WHERE owner_id=?", (str(uid),))}
@@ -398,7 +400,7 @@ async def bootstrap(request):
                         "later": partner.kv_get(db, f"onboard:{uid}:later") == "1",
                         "registration_url": registration_url,
                         "progress": logic.onboarding_status(db, uid),
-                        "partner_url": logic.partner_link(request.app["db"], uid)},
+                        "partner_url": logic.partner_link(request.app[DB_KEY], uid)},
         "founder": logic.is_founder(uid), "update_alerts": logic.update_alerts_on(db),
         "server_time": logic.utcnow().isoformat() + "Z",
         # интервал фонового обновления Mini App; клиент ждёт не меньше 30 с
@@ -407,7 +409,7 @@ async def bootstrap(request):
 
 async def notifications(request):
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     if request.method == "POST":
         data = await request.json()
         if not isinstance(data, dict) or data.get("action") != "read":
@@ -427,7 +429,7 @@ async def onboarding_progress(request):
     step = data.get("step")
     if step not in (*steps, "later") or type(data.get("done")) is not bool:
         raise web.HTTPBadRequest(text="Некорректный шаг")
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     # «Зарегистрируюсь позже»: новичок открывает всё приложение без своих
     # счетов — общий счёт и то, чем поделился пригласивший. Хранится на
     # сервере, чтобы выбор не сбрасывался на другом устройстве
@@ -528,7 +530,7 @@ def retained_history_start(db, login):
 async def overview_report(request):
     uid, _ = authorize(request)
     title, since, until = report_period(request.query)
-    db = request.app["trades"]
+    db = request.app[TRADES_KEY]
     personal = accounts.dedup(accounts.load(uid))
     currencies = {((store.get_state(db, a["login"]) or {}).get("currency") or "USD").upper()
                   for a in personal}
@@ -538,7 +540,7 @@ async def overview_report(request):
     byn_per_unit = None
     if currencies - {"USD"}:
         try:
-            byn_per_unit = (await fx_snapshot(request.app["db"]))["rates"]
+            byn_per_unit = (await fx_snapshot(request.app[DB_KEY]))["rates"]
         except fx.FxUnavailable as exc:
             raise web.HTTPServiceUnavailable(text="Курс валют временно недоступен") from exc
     chart = {}
@@ -661,7 +663,7 @@ def capital_steps(moves):
 async def report(request):
     uid, _ = authorize(request)
     acc = current_account_settings(owned(uid, request.match_info["login"]))
-    account_state = store.get_state(request.app["trades"], acc["login"])
+    account_state = store.get_state(request.app[TRADES_KEY], acc["login"])
     if not account_state:
         return web.json_response({"pending": True, "deals": [], "months": [], "chart": []})
     trades.use(acc)
@@ -759,13 +761,13 @@ async def report(request):
         ordered = sorted(steps.values(), key=lambda v: v[2])
         series = ([{"time": ordered[0][2].isoformat() + "Z", "capital": ordered[0][0]}] if ordered else []) + [
             {"time": v[2].isoformat() + "Z", "capital": v[1]} for v in ordered]
-        site = (partner.site_moves(request.app["db"], acc.get("cabinet") or "", since, until)
+        site = (partner.site_moves(request.app[DB_KEY], acc.get("cabinet") or "", since, until)
                 if acc.get("cabinet") else [])
         extra = {"commission_total": round(sum(fees), 2), "commission_count": len(fees),
                  "capital_series": series,
                  "site_moves": [{**m, "time": m["time"] + "Z"} for m in site]}
     timeline = report_timeline(chart, since, until, account_state, all_rows,
-                               retained_history_start(request.app["trades"], acc["login"]))
+                               retained_history_start(request.app[TRADES_KEY], acc["login"]))
     return web.json_response({**extra, "timeline": timeline, "title": title, "summary": summary, "currency": cur,
         "deals": deals, "has_more": offset + 50 < len(filtered), "offset": offset,
         "insights": insights, "day_totals": day_totals,
@@ -781,13 +783,13 @@ async def price_chart(request):
     """
     uid, _ = authorize(request)
     acc = current_account_settings(owned(uid, request.match_info["login"]))
-    if not store.get_state(request.app["trades"], acc["login"]):
+    if not store.get_state(request.app[TRADES_KEY], acc["login"]):
         return web.json_response({"pending": True, "candles": [], "trades": []})
     trades.use(acc)
     title, since, until = report_period(request.query)
     edge = trades.clock() - timedelta(days=store.CANDLE_KEEP_DAYS)
     since = max(since, edge)
-    db = request.app["trades"]
+    db = request.app[TRADES_KEY]
     candles = store.get_candles(db, since, until)
     rows = [r for r in trades.fetch(since, until) if r["is_closing"] or r["is_opening"]]
     # сравниваем по базовому имени: у брокера тикеры с суффиксом (XAUUSD.f),
@@ -867,7 +869,7 @@ async def add_account(request):
         if any(int(a["login"]) == login for a in accounts.load()):
             raise web.HTTPConflict(text="Счёт уже подключён. Попросите владельца прислать приглашение")
         # Do not reveal abandoned trading history until credentials are verified.
-        if store.get_state(request.app["trades"], login):
+        if store.get_state(request.app[TRADES_KEY], login):
             raise web.HTTPConflict(text="Для повторного подключения этого счёта обратитесь к владельцу бота")
         accounts.add({"owner": uid, "login": login, "server": server,
             "name": bounded_text(data, "name", 48, True),
@@ -883,7 +885,7 @@ async def change_account(request):
     uid, _ = authorize(request)
     data = await json_object(request) if request.method != "DELETE" else {}
     with locked(accounts.PATH):
-        return _change_account(uid, request.match_info["login"], request.method, data, request.app["db"])
+        return _change_account(uid, request.match_info["login"], request.method, data, request.app[DB_KEY])
 
 
 TERM_STEPS = (30, 7, 1)     # за сколько дней до конца срока предупреждаем
@@ -1014,7 +1016,7 @@ def _change_account(uid, login, method, data, db=None):
 
 async def people(request):
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     guests = [{"id": guest, "name": name, "since": logic.when_joined(db, guest),
                "accounts": [{"login": a["login"], "name": a.get("strategy") or a["name"],
                              "shared": str(a.get("shared_by", "")) == uid and a.get("shared_origin") != "inferred"}
@@ -1043,7 +1045,7 @@ async def cabinet_report(request):
 
 async def invite(request):
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     username = os.getenv("TELEGRAM_BOT_USERNAME", "tagmarketgold_bot")
     if request.method != "DELETE" and not logic.partner_link(db, uid):
         raise web.HTTPPreconditionRequired(text="Сначала сохраните свою ссылку из раздела Partner в IB Portal")
@@ -1067,7 +1069,7 @@ async def invite(request):
 
 async def partner_profile(request):
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     if request.method == "GET":
         return web.json_response({"url": logic.partner_link(db, uid),
                                   "portal": "https://exfusion.ibportal.io"})
@@ -1081,7 +1083,7 @@ async def partner_profile(request):
 
 async def guest_action(request):
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     guest = request.match_info["guest"]
     if str(partner.kv_get(db, f"guest_by:{guest}")) != uid or logic.is_founder(guest) or guest == uid:
         raise web.HTTPForbidden(text="Нет доступа к этому гостю")
@@ -1123,7 +1125,7 @@ async def guest_action(request):
 
 async def guest_detail(request):
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     guest = request.match_info["guest"]
     if str(partner.kv_get(db, f"guest_by:{guest}")) != uid:
         raise web.HTTPForbidden(text="Нет доступа к этому гостю")
@@ -1133,14 +1135,14 @@ async def guest_detail(request):
 
 async def action(request):
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     data = await json_object(request)
     kind = data.get("action")
     if kind == "restart":
         acc = owned(uid, mt5_login(data.get("login")))
         if acc.get("shared_by"):
             raise web.HTTPForbidden(text="Общий терминал недоступен для управления гостю")
-        store.set_command(request.app["trades"], acc["login"], "restart_terminal")
+        store.set_command(request.app[TRADES_KEY], acc["login"], "restart_terminal")
         partner.kv_set(db, f"restart_asked:{uid}", "1")
     elif kind == "update_alerts" and logic.is_founder(uid):
         if type(data.get("value")) is not bool:
@@ -1224,7 +1226,7 @@ async def admin_machine(request):
     if not logic.is_founder(uid):
         raise web.HTTPForbidden(text="Только для основателя")
     data = await json_object(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     host, action = data.get("host"), data.get("action")
     if host not in {m["host"] for m in machine_states(db, time.time())}:
         raise web.HTTPNotFound(text="Машина не найдена")
@@ -1244,7 +1246,7 @@ async def admin(request):
     uid, _ = authorize(request)
     if not logic.is_founder(uid):
         raise web.HTTPForbidden(text="Только для основателя")
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     return web.json_response({"machines": machine_states(db, time.time()),
         "active": partner.kv_get(db, "active_machine"),
         "primary_host": coordination.primary_override(db),
@@ -1323,7 +1325,7 @@ async def broadcast(request):
         markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
             text=button_text, web_app=WebAppInfo(url=app_url))]]) if button_text else None
         target = str(data.get("target", "all"))
-        db = request.app["db"]
+        db = request.app[DB_KEY]
         known = {u for u, _ in logic.all_guests(db)}
         if target != "all" and target not in known:
             raise web.HTTPNotFound(text="Получатель не найден")
@@ -1447,7 +1449,7 @@ async def app_redirect(request):
 
 async def project_api(request):
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     project_id = request.match_info.get("project_id")
     account_id = request.match_info.get("account_id")
     data = await json_object(request) if request.method in {"POST", "PATCH"} else {}
@@ -1478,7 +1480,7 @@ async def project_api(request):
 
 async def project_forecast(request):
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     ids = request.query.getall("id", [])
     if not ids and request.query.get("all", "1") != "0":
         ids = [p["id"] for p in projects.list_for(db, uid)]
@@ -1503,7 +1505,7 @@ async def tagmarket_forecast(request):
     start = projects.today()
     if target < start or target > start + timedelta(days=3660):
         raise web.HTTPBadRequest(text="Дата прогноза должна быть в пределах 10 лет")
-    db = request.app["trades"]
+    db = request.app[TRADES_KEY]
     personal = [current_account_settings(a) for a in accounts.dedup(accounts.load(uid))]
     personal = [a for a in personal if (logic.term_state(a, stats=False) or {}).get("status") != "annulled"]
     states = {a["login"]: store.get_state(db, a["login"]) for a in personal}
@@ -1511,7 +1513,7 @@ async def tagmarket_forecast(request):
     byn_per_unit = None
     if currencies - {"USD"}:
         try:
-            byn_per_unit = (await fx_snapshot(request.app["db"]))["rates"]
+            byn_per_unit = (await fx_snapshot(request.app[DB_KEY]))["rates"]
         except fx.FxUnavailable as exc:
             raise web.HTTPServiceUnavailable(text="Курс валют временно недоступен") from exc
     today = trades.clock().date()
@@ -1562,7 +1564,7 @@ def _section_call(fn):
 async def activity_api(request):
     """Активности: GET — сводка за ?days=, POST — запись, DELETE /{id}, PUT /goals."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     entry_id = request.match_info.get("entry_id")
     if request.method == "GET":
         raw = request.query.get("days", "30")
@@ -1598,7 +1600,7 @@ async def activity_sync(request):
     auth = request.headers.get("Authorization", "")
     key = (auth[7:].strip() if auth.lower().startswith("bearer ") else
            request.headers.get("X-Sync-Key") or request.query.get("key"))
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     # приложение для Android шлёт шаги из Health Connect со своим токеном устройства
     owner = devices.owner_for(db, key) or activity.owner_for(db, key)
     if owner is None or partner.kv_get(db, f"left:{owner}") == "1":
@@ -1622,7 +1624,7 @@ async def activity_sync(request):
 async def activity_sync_key(request):
     """Ключ синхронизации владельца: GET — состояние, POST — новый ключ, DELETE — отключить."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     if request.method == "POST":
         key = activity.create_token(db, uid)
         return web.json_response({**activity.sync_status(db, uid), "key": key, "url": sync_url(request)})
@@ -1634,7 +1636,7 @@ async def activity_sync_key(request):
 async def spend_api(request):
     """Траты: GET — список и сводка, POST — новая, PATCH/DELETE /{id}."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     item_id, method = request.match_info.get("item_id"), request.method
     if method == "GET":
         return web.json_response(_section_call(lambda: spend.overview(db, uid, span=request.query.get("span", "month"))))
@@ -1653,7 +1655,7 @@ async def live_api(request):
     """Живая синхронизация: ?rev= — последний известный номер. Ответ — как только
     данные изменились (или через LIVE_WAIT секунд с тем же номером)."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     try:
         since = int(request.query.get("rev", "-1"))
     except ValueError:
@@ -1671,8 +1673,8 @@ async def live_marks(request, handler):
     """Успешное изменение через API — отметка для живой синхронизации других копий приложения."""
     response = await handler(request)
     if (request.method in ("POST", "PUT", "PATCH", "DELETE") and request.path.startswith("/api/")
-            and request.get("uid") and getattr(response, "status", 500) < 400):
-        live.bump(request.app["db"], request["uid"], live.section_for(request.path))
+            and request.get(UID_KEY) and getattr(response, "status", 500) < 400):
+        live.bump(request.app[DB_KEY], request[UID_KEY], live.section_for(request.path))
     return response
 
 
@@ -1687,7 +1689,7 @@ async def device_pair(request):
     if count >= 10:
         raise web.HTTPTooManyRequests(text="Слишком много попыток. Подождите минуту")
     data = await json_object(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     result = _section_call(lambda: devices.pair(db, data.get("code"), data.get("name")))
     if partner.kv_get(db, f"left:{result['owner']}") == "1":
         devices.revoke(db, result["owner"])
@@ -1700,7 +1702,7 @@ async def device_logout(request):
     token = device_token(request)
     if not token:
         raise web.HTTPBadRequest(text="Выход — только из приложения для Android")
-    devices.revoke_token(request.app["db"], token)
+    devices.revoke_token(request.app[DB_KEY], token)
     return web.json_response({"ok": True})
 
 
@@ -1711,7 +1713,7 @@ async def device_push(request):
         raise web.HTTPBadRequest(text="Только из приложения для Android")
     authorize(request)                      # устройство должно быть привязано
     data = await json_object(request)
-    if not _section_call(lambda: push.set_token(request.app["db"], token, data.get("token"))):
+    if not _section_call(lambda: push.set_token(request.app[DB_KEY], token, data.get("token"))):
         raise web.HTTPUnauthorized(text="Устройство отвязано")
     return web.json_response({"ok": True, "enabled": push.account() is not None})
 
@@ -1719,7 +1721,7 @@ async def device_push(request):
 async def devices_api(request):
     """Привязанные устройства: GET — список, POST /code — код для входа, DELETE /{id} — отвязать."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     if request.method == "DELETE":
         _section_call(lambda: devices.revoke(db, uid, request.match_info["device_id"]))
         return web.json_response({"ok": True})
@@ -1732,7 +1734,7 @@ async def devices_api(request):
 async def goals_api(request):
     """Цели накоплений: GET — список, POST — новая, PATCH/DELETE /{id}, POST /{id}/add — отложить или забрать."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     goal_id, method = request.match_info.get("goal_id"), request.method
     if method == "GET":
         return web.json_response(goals.overview(db, uid))
@@ -1749,7 +1751,7 @@ async def goals_api(request):
 async def friends_api(request):
     """Друзья: GET — круг и общие траты с долгами; POST /split — запись, DELETE /split/{id}."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     info, method, path = request.match_info, request.method, request.path
     if path == "/api/friends":
         return web.json_response(friends.overview(db, uid))
@@ -1766,7 +1768,7 @@ async def friends_api(request):
 async def profile_api(request):
     """Мой публичный профиль: GET — настройки, PATCH — открыть/закрыть, описание и разделы."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     if request.method == "GET":
         return web.json_response(friends.profile(db, uid))
     data = await json_object(request)
@@ -1776,7 +1778,7 @@ async def profile_api(request):
 async def friend_profile_api(request):
     """Профиль друга: 404 — не друг, 403 — профиль закрыт; в ответе только открытые разделы."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     try:
         return web.json_response(friends.public_profile(db, uid, request.match_info["friend_id"]))
     except LookupError as exc:
@@ -1788,7 +1790,7 @@ async def friend_profile_api(request):
 async def income_api(request):
     """Зарплата: GET — зачисления и сводка, POST — новое, PATCH/DELETE /{id}."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     item_id, method = request.match_info.get("item_id"), request.method
     if method == "GET":
         income.credit_due(db, uid)
@@ -1804,7 +1806,7 @@ async def income_api(request):
 async def banks_api(request):
     """Банки и счета: список, создание, правка, удаление, история и входящие сообщения."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     info, method, path = request.match_info, request.method, request.path
     data = await json_object(request) if method in {"POST", "PATCH"} else {}
     if path == "/api/banks":
@@ -1836,7 +1838,7 @@ async def banks_sync(request):
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
         key = auth[7:].strip()
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     owner = activity.owner_for(db, key)
     if owner is None or partner.kv_get(db, f"left:{owner}") == "1":
         raise web.HTTPUnauthorized(text="Ключ синхронизации не подходит — создайте новый в приложении")
@@ -1864,7 +1866,7 @@ async def banks_sync(request):
 async def lists_api(request):
     """Задачи, заметки и календарь — один обработчик на все пути раздела."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     info, method, path = request.match_info, request.method, request.path
     data = await json_object(request) if method in {"POST", "PATCH"} else {}
     if path == "/api/lists":
@@ -1987,7 +1989,7 @@ def station_prefs(db, uid):
 
 async def station_preferences(request):
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     if request.method == "GET":
         return web.json_response(station_prefs(db, uid))
     data = await json_object(request)
@@ -2006,7 +2008,7 @@ async def station_preferences(request):
 async def insights_api(request):
     """Баланс жизни без полной перезагрузки: после правки задач, активностей, проектов."""
     uid, _ = authorize(request)
-    db = request.app["db"]
+    db = request.app[DB_KEY]
     display = partner.kv_get(db, f"display_currency:{uid}", "USD")
     rates = None
     if display != "USD":
@@ -2024,35 +2026,35 @@ async def display_preference(request):
     uid, _ = authorize(request)
     key = f"display_currency:{uid}"
     if request.method == "GET":
-        return web.json_response({"currency": partner.kv_get(request.app["db"], key, "USD")})
+        return web.json_response({"currency": partner.kv_get(request.app[DB_KEY], key, "USD")})
     data = await json_object(request)
     currency = data.get("currency")
     if currency not in {"USD", "BYN", "RUB"}:
         raise web.HTTPBadRequest(text="Выберите USD, BYN или RUB")
-    partner.kv_set(request.app["db"], key, currency)
+    partner.kv_set(request.app[DB_KEY], key, currency)
     return web.json_response({"currency": currency})
 
 
 def setup(app):
     global _state_db
-    _state_db = app["db"]
-    projects.setup(app["db"])
-    activity.setup(app["db"])
-    banks.setup(app["db"])
-    lists.setup(app["db"])
-    spend.setup(app["db"])
-    income.setup(app["db"])
-    goals.setup(app["db"])
-    devices.setup(app["db"])
-    push.setup(app["db"])
-    friends.setup(app["db"])
+    _state_db = app[DB_KEY]
+    projects.setup(app[DB_KEY])
+    activity.setup(app[DB_KEY])
+    banks.setup(app[DB_KEY])
+    lists.setup(app[DB_KEY])
+    spend.setup(app[DB_KEY])
+    income.setup(app[DB_KEY])
+    goals.setup(app[DB_KEY])
+    devices.setup(app[DB_KEY])
+    push.setup(app[DB_KEY])
+    friends.setup(app[DB_KEY])
     # Legacy copies lack provenance. Matching only a login is unsafe: an
     # independently added account may use that number with another password.
     with locked(accounts.PATH):
         accs = accounts._read()
         changed = False
         for acc in accs:
-            parent = partner.kv_get(app["db"], f"guest_by:{acc['owner']}")
+            parent = partner.kv_get(app[DB_KEY], f"guest_by:{acc['owner']}")
             if not acc.get("shared_by") and parent and any(
                     str(src["owner"]) == str(parent) and src["login"] == acc["login"]
                     and src["server"] == acc["server"]

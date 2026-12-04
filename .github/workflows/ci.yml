@@ -43,6 +43,10 @@ jobs:
         run: ruff check .
       - name: Логика денег (selfcheck)
         run: python tests/selfcheck.py
+      - name: Фоновый запуск MT5 и самообновление агента
+        run: |
+          python tests/test_trades_background.py
+          python tests/test_agent_update.py
       - name: API, права, аренда опроса
         run: python tests/test_miniapp.py
       - name: Синтаксис web/app.js

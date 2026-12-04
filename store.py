@@ -120,6 +120,8 @@ def open_db(path: str = None) -> sqlite3.Connection:
     # блокировку дольше обычного) иначе роняла параллельный /agent/sync 500-й
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA busy_timeout=10000")
+    db.execute("PRAGMA synchronous=NORMAL")
+    db.execute("PRAGMA temp_store=MEMORY")
     db.executescript(SCHEMA)
     # база могла остаться от прежней версии — дописываем недостающие колонки
     have = {r["name"] for r in db.execute("PRAGMA table_info(state)").fetchall()}

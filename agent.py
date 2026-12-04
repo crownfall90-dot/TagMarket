@@ -31,10 +31,12 @@ primary ждёт, пока тот же коммит не проходит CANARY
 хранит это в /agent/update_status, машины друг про друга напрямую не знают).
 """
 
+import atexit
 import logging
 import logging.handlers
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -333,14 +335,49 @@ def claim_terminal(*, discover_adapters: bool = False) -> str:
     return "unavailable"
 
 
+_holding_lease = False
+_shutdown_handlers_installed = False
+
+
 def release_terminal() -> None:
     """Освободить аренду при штатном завершении/перезапуске, чтобы новый процесс не ждал TTL."""
+    global _holding_lease
+    _holding_lease = False
     try:
         http.post(f"{SERVER}/agent/release", headers={"X-Token": TOKEN},
                   json={"host": socket.gethostname(), "session": SESSION},
                   timeout=5, discover_adapters=False)
     except Exception:
         pass
+
+
+def _release_on_exit() -> None:
+    """Освободить аренду при остановке агента, только если она сейчас у этого процесса."""
+    global _holding_lease
+    if not _holding_lease:
+        return
+    _holding_lease = False
+    release_terminal()
+
+
+def _install_shutdown_handlers() -> None:
+    global _shutdown_handlers_installed
+    if _shutdown_handlers_installed:
+        return
+    _shutdown_handlers_installed = True
+    atexit.register(_release_on_exit)
+
+    def _on_signal(_signum, _frame):
+        _release_on_exit()
+        raise SystemExit(0)
+
+    for name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except (OSError, ValueError):
+                pass
 # ощутимо больше цикла синка (по умолчанию 15с) — короткая сетевая заминка
 # на primary не должна включать вторую машину поверх первой
 STANDBY_TIMEOUT = int(os.getenv("STANDBY_TIMEOUT", 90))
@@ -1184,6 +1221,7 @@ def _run_quietly() -> None:
     """Самый низкий приоритет для самого агента — он лишь дёргает терминал
     и шлёт HTTP-запросы раз в несколько секунд, процессору пользователя
     это не должно быть заметно вообще, даже под большой нагрузкой."""
+    _install_shutdown_handlers()
     if os.name != "nt":
         _warn_legacy_scheduled_tasks()
         return
@@ -1244,8 +1282,10 @@ def main():
     paused = False
     discover_adapters = False
     auth_backoff: dict[str, tuple[int, float]] = {}
+    global _holding_lease
     while True:
         lease_state = claim_terminal(discover_adapters=discover_adapters)
+        _holding_lease = lease_state == "granted"
         if lease_state in ("disabled", "unavailable"):
             if lease_state == "disabled":
                 if not paused:
@@ -1340,6 +1380,7 @@ def main():
                 continue
             if time.monotonic() - last_claim_at >= LEASE_RECHECK_EVERY:
                 lease_state = claim_terminal()
+                _holding_lease = lease_state == "granted"
                 if lease_state != "granted":
                     break
                 last_claim_at = time.monotonic()
@@ -1371,6 +1412,7 @@ def main():
         if candle_due:
             if time.monotonic() - last_claim_at >= LEASE_RECHECK_EVERY:
                 lease_state = claim_terminal()
+                _holding_lease = lease_state == "granted"
                 if lease_state == "granted":
                     last_claim_at = time.monotonic()
             if lease_state == "granted":
