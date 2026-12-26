@@ -4,6 +4,7 @@
 # Базы копируем через .backup самой sqlite: простой cp во время записи даёт
 # битый файл, а бот пишет постоянно.
 set -eu
+umask 077
 
 SRC=/opt/tagmarkets
 DATA=$SRC/data                 # store.py/partner.py/accounts.py — все по умолчанию тут,
@@ -21,8 +22,9 @@ for db in trades.db state.db; do
     sqlite3 "$DATA/$db" ".backup '$OUT/$db'"
 done
 
-# счета и настройки: в них пароли, поэтому копия только для root
+# счета, ключ шифрования и настройки: в них пароли, поэтому копия только для root
 [ -f "$DATA/accounts.json" ] && cp -p "$DATA/accounts.json" "$OUT/"
+[ -f "$DATA/accounts.json.key" ] && cp -p "$DATA/accounts.json.key" "$OUT/"
 [ -f "$SRC/.env" ] && cp -p "$SRC/.env" "$OUT/"
 
 # пустой архив «готов» молча — раньше пути были неверными, и копия годами

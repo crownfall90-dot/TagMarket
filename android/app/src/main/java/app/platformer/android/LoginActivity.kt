@@ -136,6 +136,13 @@ class LoginActivity : ComponentActivity() {
         intro(findViewById(R.id.login_content))
         // новая версия — обязательна: окно обновления закрывает и экран входа
         updater = Updater(this, findViewById(R.id.login_root))
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (updater?.blocking == true) { finish(); return }
+                if (updater?.back() == true) return
+                finish()
+            }
+        })
     }
 
     /** Код без дефиса и лишних символов. */
@@ -177,10 +184,12 @@ class LoginActivity : ComponentActivity() {
         (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.hideSoftInputFromWindow(code.windowToken, 0)
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { Api.pair(value, "${Build.MANUFACTURER} ${Build.MODEL}".trim()) }
+                runCatching {
+                    val token = Api.pair(value, "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+                    TokenStore(applicationContext).token = token
+                }
             }
-            result.onSuccess { token ->
-                TokenStore(this@LoginActivity).token = token
+            result.onSuccess {
                 startActivity(Intent(this@LoginActivity, MainActivity::class.java))
                 overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
                 finish()
@@ -188,7 +197,8 @@ class LoginActivity : ComponentActivity() {
                 busy = false
                 enter.isEnabled = true
                 enter.text = getString(R.string.login_enter)
-                showError(e.message ?: getString(R.string.login_failed))
+                val msg = if (e is Api.HttpError) e.message else null
+                showError(msg?.takeIf { it.isNotBlank() } ?: getString(R.string.login_failed))
                 renderCells(true)
                 shake()
             }

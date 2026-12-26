@@ -11,6 +11,7 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import calendar
+import html
 import uuid
 
 CURRENCIES = ("USD", "EUR", "RUB", "BYN")
@@ -203,7 +204,7 @@ def delete(db, owner, item_id):
 SPANS = ("month", "year")
 
 
-def overview(db, owner, on=None, span="month"):
+def overview(db, owner, on=None, span="month", *, remind=True):
     """Траты пользователя и сводка: в месяц по регулярным, этот месяц (или год — span), ближайшие списания."""
     on = on or today()
     if span not in SPANS:
@@ -239,10 +240,11 @@ def overview(db, owner, on=None, span="month"):
             upcoming.append({"id": r[0], "title": r[1], "amount": cents / 100, "currency": cur,
                              "category": category, "date": nxt.isoformat(), "in_days": (nxt - on).days})
     upcoming.sort(key=lambda u: (u["date"], u["title"]))
-    try:
-        check_upcoming_reminders(db)
-    except Exception:
-        pass
+    if remind:
+        try:
+            check_upcoming_reminders(db)
+        except Exception:
+            pass
     money = lambda d: {cur: round(v / 100, 2) for cur, v in sorted(d.items())}
     return {
         "items": items,
@@ -289,12 +291,16 @@ def check_upcoming_reminders(db, target_days: int = 5) -> list:
             if created:
                 tg_text = (
                     f"🔔 <b>Предстоящая трата через 5 дней</b>\n\n"
-                    f"💳 <b>{title}</b>\n"
-                    f"💵 Сумма: <b>{amount_str} {currency}</b>\n"
-                    f"⏳ Период: {period_lbl}\n"
+                    f"💳 <b>{html.escape(title)}</b>\n"
+                    f"💵 Сумма: <b>{html.escape(amount_str)} {html.escape(currency)}</b>\n"
+                    f"⏳ Период: {html.escape(period_lbl)}\n"
                     f"📅 Дата списания: <b>{date_str}</b>"
                 )
-                partner.enqueue_webhook_delivery(db, event_key, {"type": "text", "text": tg_text})
+                partner.enqueue_webhook_delivery(
+                    db, event_key, {"type": "text", "text": tg_text, "chat_id": str(owner_id)}
+                )
                 reminded.append({"id": item_id, "title": title, "date": nxt.isoformat()})
+    if reminded:
+        db.commit()
     return reminded
 

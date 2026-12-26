@@ -19,6 +19,7 @@ exfusion.ibportal.io, а его API — REST с JWT на api.ibportal.io.
     IB_ORIGIN=https://exfusion.ibportal.io
 """
 
+import asyncio
 import logging
 import os
 from datetime import datetime, timedelta, timezone
@@ -44,6 +45,14 @@ TOKEN_FILE = os.getenv("IB_TOKEN_FILE", os.path.join(
 _token: str = ""
 _refresh: str = ""
 _expires: datetime = datetime.min.replace(tzinfo=timezone.utc)
+_renew_lock: asyncio.Lock | None = None
+
+
+def _lock() -> asyncio.Lock:
+    global _renew_lock
+    if _renew_lock is None:
+        _renew_lock = asyncio.Lock()
+    return _renew_lock
 
 
 class PortalError(RuntimeError):
@@ -198,15 +207,27 @@ async def _renew(session: aiohttp.ClientSession) -> None:
     await login(session)        # капча его отобьёт, но сообщение будет внятным
 
 
+async def _ensure_fresh(session: aiohttp.ClientSession, stale_token: str | None = None) -> None:
+    """Сериализует продление одноразового refresh-токена между корутинами."""
+    async with _lock():
+        if stale_token is not None:
+            if _token and _token != stale_token:
+                return
+        elif _token and datetime.now(timezone.utc) < _expires:
+            return
+        await _renew(session)
+
+
 async def get(session: aiohttp.ClientSession, path: str, **params):
     """GET к кабинету. Токен получаем и продлеваем сами."""
     if not _token or datetime.now(timezone.utc) >= _expires:
-        await _renew(session)
+        await _ensure_fresh(session)
 
+    used_token = _token
     url = f"{API}{BASE}/{path.lstrip('/')}"
     async with session.get(url, headers=_headers(), params=params or None) as r:
         if r.status == 401:     # токен отозвали раньше срока — продлеваем и повторяем
-            await _renew(session)
+            await _ensure_fresh(session, stale_token=used_token)
             async with session.get(url, headers=_headers(), params=params or None) as retry:
                 if retry.status != 200:
                     raise PortalError(f"{path}: {retry.status} {_message(await _json(retry))}")

@@ -65,15 +65,16 @@ object Alerts {
     }
 
     /** Новые события с сервера → уведомления. Первый запуск только запоминает, что уже было. */
-    @Synchronized
     fun check(context: Context, token: String) {
         val items = Api.notifications(token)
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val newest = items.maxOfOrNull { it.id } ?: return
-        val last = prefs.getLong("last_id", -1L)
-        prefs.edit().putLong("last_id", maxOf(newest, last)).apply()
-        if (last < 0 || foreground || !allowed(context)) return
-        val fresh = items.filter { it.id > last && !it.read }.sortedBy { it.id }.takeLast(MAX_AT_ONCE)
+        val fresh = synchronized(this) {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val newest = items.maxOfOrNull { it.id } ?: return
+            val last = prefs.getLong("last_id", -1L)
+            prefs.edit().putLong("last_id", maxOf(newest, last)).apply()
+            if (last < 0 || foreground || !allowed(context)) return
+            items.filter { it.id > last && !it.read }.sortedBy { it.id }.takeLast(MAX_AT_ONCE)
+        }
         fresh.forEach { show(context, it) }
     }
 
@@ -118,17 +119,19 @@ object Alerts {
 }
 
 class AlertsWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         // вышла новая версия — «Мы обновились», даже если вход не выполнен
         runCatching { UpdateNotice.check(applicationContext) }
-        val token = TokenStore(applicationContext).token ?: return Result.success()
-        return try {
+        val token = TokenStore(applicationContext).token ?: return@withContext Result.success()
+        try {
             Alerts.check(applicationContext, token)
             Result.success()
         } catch (e: Api.HttpError) {
             if (e.status == 401) {          // устройство отвязали — больше не спрашиваем
                 Alerts.cancel(applicationContext)
                 Result.success()
+            } else if (e.status in 400..499 && e.status != 408 && e.status != 429) {
+                Result.failure()
             } else Result.retry()
         } catch (_: Exception) {
             Result.retry()

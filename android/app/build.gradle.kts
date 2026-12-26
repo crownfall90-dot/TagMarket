@@ -42,10 +42,10 @@ val firebase: Map<String, String> = run {
     val info = client["client_info"] as Map<String, Any?>
     val key = (client["api_key"] as? List<Map<String, Any?>>)?.firstOrNull()?.get("current_key")
     mapOf(
-        "APP_ID" to info["mobilesdk_app_id"].toString(),
-        "API_KEY" to key.toString(),
-        "PROJECT_ID" to project["project_id"].toString(),
-        "SENDER_ID" to project["project_number"].toString(),
+        "APP_ID" to (info["mobilesdk_app_id"] as? String).orEmpty(),
+        "API_KEY" to (key as? String).orEmpty(),
+        "PROJECT_ID" to (project["project_id"] as? String).orEmpty(),
+        "SENDER_ID" to (project["project_number"] as? String).orEmpty(),
     )
 }
 
@@ -100,11 +100,6 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            if (keystoreFile != null) {
-                signingConfig = signingConfigs.getByName("upload")
-            } else if (directKeyReady) {
-                signingConfig = signingConfigs.getByName("directKey")
-            }
         }
     }
 
@@ -115,10 +110,18 @@ android {
         create("direct") {
             dimension = "store"
             buildConfigField("String", "UPDATE_URL", "\"$platformerUpdates\"")
+            if (directKeyReady) {
+                signingConfig = signingConfigs.getByName("directKey")
+            } else if (keystoreFile != null) {
+                signingConfig = signingConfigs.getByName("upload")
+            }
         }
         create("play") {
             dimension = "store"
             buildConfigField("String", "UPDATE_URL", "\"\"")
+            if (keystoreFile != null) {
+                signingConfig = signingConfigs.getByName("upload")
+            }
         }
     }
 

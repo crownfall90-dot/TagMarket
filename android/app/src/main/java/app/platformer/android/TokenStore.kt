@@ -30,9 +30,14 @@ class TokenStore(context: Context) {
         get() = prefs.getBoolean(KEY_ASKED, false)
         set(value) = prefs.edit().putBoolean(KEY_ASKED, value).apply()
 
-    private fun key(): SecretKey {
+    private fun key(recreate: Boolean = false): SecretKey = synchronized(KEY_LOCK) {
         val store = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-        (store.getKey(ALIAS, null) as? SecretKey)?.let { return it }
+        if (recreate) {
+            runCatching { store.deleteEntry(ALIAS) }
+        } else {
+            runCatching { store.getKey(ALIAS, null) as? SecretKey }.getOrNull()?.let { return it }
+            runCatching { store.deleteEntry(ALIAS) }
+        }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
         generator.init(
             KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
@@ -45,22 +50,32 @@ class TokenStore(context: Context) {
     }
 
     private fun encrypt(plain: String): String {
-        val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key()) }
-        val data = cipher.iv + cipher.doFinal(plain.toByteArray())
+        val bytes = plain.toByteArray(Charsets.UTF_8)
+        val data = try {
+            val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key()) }
+            cipher.iv + cipher.doFinal(bytes)
+        } catch (_: Exception) {
+            // Ключ в Android Keystore повреждён или отозван — пересоздаём один раз
+            val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key(recreate = true)) }
+            cipher.iv + cipher.doFinal(bytes)
+        }
         return Base64.encodeToString(data, Base64.NO_WRAP)
     }
 
     private fun decrypt(stored: String): String? = try {
         val data = Base64.decode(stored, Base64.NO_WRAP)
+        if (data.size <= IV_SIZE) throw IllegalArgumentException("short ciphertext")
         val cipher = Cipher.getInstance(TRANSFORMATION).apply {
             init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data, 0, IV_SIZE))
         }
-        String(cipher.doFinal(data, IV_SIZE, data.size - IV_SIZE))
-    } catch (e: Exception) {
+        String(cipher.doFinal(data, IV_SIZE, data.size - IV_SIZE), Charsets.UTF_8)
+    } catch (_: Exception) {
+        prefs.edit().remove(KEY_TOKEN).apply()
         null        // ключ сброшен (новый телефон, очистка) — войдём заново
     }
 
     private companion object {
+        val KEY_LOCK = Any()
         const val KEYSTORE = "AndroidKeyStore"
         const val ALIAS = "platformer-device-token"
         const val TRANSFORMATION = "AES/GCM/NoPadding"

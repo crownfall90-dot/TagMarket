@@ -430,15 +430,27 @@ def _write_env_atomic(path: str, text: str) -> None:
     """Записать файл целиком или не трогать вовсе: обрыв посреди записи
     оставлял пустой или обрезанный .env, и агент терял токен и настройки."""
     tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.chmod(tmp, os.stat(path).st_mode & 0o777)    # права прежнего файла
-    except OSError:
-        pass
-    os.replace(tmp, path)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            mode = 0o600
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def sync_env() -> None:
@@ -945,11 +957,18 @@ def _self_update_and_restart(lock: socket.socket, target_commit: str) -> None:
 
     # держим порт занятым, пока сами не убедимся, что новый процесс жив —
     # закрывать раньше и слепо ждать бессмысленно: если он уже упал, лучше
-    # остаться на старом коде, чем оставить машину вообще без агента
+    # откатить код на диске обратно и остаться на старом рабочем процессе
     time.sleep(3)
     if proc.poll() is not None:
-        log.error("новый процесс сразу завершился (код %s) — остаюсь на старом коде "
-                  "до ручного разбора", proc.poll())
+        log.error("новый процесс сразу завершился (код %s) — откатываю код на диске и "
+                  "остаюсь на старом коде", proc.poll())
+        if current:
+            try:
+                _run_git("reset", "--hard", current, timeout=30)
+                _write_marker(BAD_COMMIT_FILE, target_commit)
+                _write_marker(PENDING_COMMIT_FILE, "")
+            except Exception as e:
+                log.error("не удалось вернуть рабочий коммит %s на диске: %s", current[:8], e)
         return
     release_terminal()
     notify_update(target_commit)
@@ -1358,6 +1377,7 @@ def main():
             accs = fetch_accounts()
         except Exception as e:
             log.warning("не получил список счетов: %s", e)
+            _touch_beat()       # цикл жив, сервер/сеть временно недоступны — сторожу убивать некого
             # дожили до сюда без необработанного исключения — сам код рабочий,
             # даже если сервер/сеть сейчас недоступны. Подтверждаем именно
             # это, а не «удалось поговорить с MT5»: иначе брокер, лежащий
@@ -1391,6 +1411,7 @@ def main():
                 new = push(payload)
                 auth_backoff.pop(acc_key, None)
                 ok = True
+                _touch_beat()   # прогресс по каждому счёту — сторож не убьёт долгий первый круг
                 log.info("%s: отправлено %d сделок, новых %d, баланс %.2f",
                          acc["name"], len(payload["deals"]), new, payload["balance"])
             except Exception as e:

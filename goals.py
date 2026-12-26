@@ -91,9 +91,13 @@ def save(db, owner, data, goal_id=None):
     emoji = _text(merged.get("emoji"), 8, "Значок")
     target = _cents(data["target"]) if "target" in data else (round(old["target"] * 100) if old else _cents(None))
     saved = 0
-    if "saved" in data and data["saved"] not in (None, "", 0, "0"):
-        saved = _cents(data["saved"])
-    elif old and "saved" not in data:
+    if "saved" in data:
+        raw_saved = data["saved"]
+        if isinstance(raw_saved, bool):
+            raise ValueError("Укажите сумму")
+        if raw_saved not in (None, "", 0, "0"):
+            saved = _cents(raw_saved)
+    elif old:
         saved = round(old["saved"] * 100)
     currency = merged.get("currency")
     if currency not in CURRENCIES:
@@ -121,7 +125,8 @@ def contribute(db, owner, goal_id, amount):
         raise ValueError("Укажите сумму")
     raw = str(amount).strip()
     sign = -1 if raw.startswith("-") else 1
-    cents = sign * _cents(raw.lstrip("-+"))
+    body = raw[1:] if raw.startswith(("-", "+")) else raw
+    cents = sign * _cents(body)
     with db:
         goal = get(db, owner, goal_id)
         saved = round(goal["saved"] * 100) + cents

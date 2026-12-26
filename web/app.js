@@ -286,8 +286,10 @@ function faqSteps(steps){return `<ol class="faq-steps">${steps.map(s=>`<li><span
 function faqItem(q,body,open=false){return `<details class="faq-item" data-ui-key="faq-${esc(q)}"${open?' open':''}><summary><span>${esc(q)}</span>${icon('chevron')}</summary><div class="faq-body">${body}</div></details>`;}
 function faqGroup(eyebrow,title,ico,items,id='',classes='panel faq-card'){return `<section class="${classes}"${id?` id="${id}"`: ''}><div class="faq-card-head"><span class="faq-card-icon">${icon(ico)}</span><div><span class="eyebrow">${esc(eyebrow)}</span><h2>${esc(title)}</h2></div></div>${items}</section>`;}
 function faqView(){
- const reg=state.data?.onboarding?.registration_url||'';
- const ext=(href,label)=>`<a class="text-link" href="${esc(href)}" target="_blank" rel="noopener">${esc(label)} ${icon('arrow')}</a>`;
+ const rawReg=state.data?.onboarding?.registration_url||'';
+ const safeUrl=u=>/^https?:\/\//i.test(String(u||'').trim())?String(u).trim():'';
+ const reg=safeUrl(rawReg);
+ const ext=(href,label)=>{const u=safeUrl(href);return u?`<a class="text-link" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(label)} ${icon('arrow')}</a>`:esc(label);};
  const code=v=>`<code class="faq-code">${esc(v)}</code>`;
  const strategies=faqGroup('СТРАТЕГИИ','NEO и SONIC','chart',
   faqStrategy('SONIC','XAU',['Алгоритм + трейдер · золото (XAUUSD)',['Подписчиков','140 000+'],['Доходность','~20% в месяц'],['Макс. просадка','0,26%'],['Прибыльных сделок','≈ 89%'],['Комиссия','30% от прибыли'],['Минимум','10 $']],
@@ -1575,7 +1577,8 @@ function projectsView(){
  const cur=state.displayCurrency;
  if(state.projects===null)return `<div class="project-space fin">${header('Финансы','Банки, проекты и TagMarket')}${state.projectsError?empty('Не удалось загрузить проекты',state.projectsError,button('refresh','Попробовать снова')):'<p class="muted">Загружаем…</p>'}</div>`;
  const portfolio=portfolioTotals();
- const scope=state.incomeScope||(localStorage.getItem('fin-income-scope')||'projects');
+ let savedScope='projects';try{savedScope=localStorage.getItem('fin-income-scope')||'projects';}catch{}
+ const scope=state.incomeScope||savedScope;
  state.incomeScope=scope;
 
  let dailyProj=0,knownProj=false;for(const p of activeProjects()){const inc=projectDailyIncome(p),v=inc==null||p.calculation_limited?null:displayAmount(inc,p.currency);if(v!=null){dailyProj+=v;knownProj=true;}}

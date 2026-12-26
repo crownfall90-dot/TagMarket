@@ -26,10 +26,16 @@ def read(db):
     return lease
 
 
+def _begin_immediate(db):
+    if db.in_transaction:
+        db.commit()
+    db.execute("BEGIN IMMEDIATE")
+
+
 def claim(db, host, session, role, now=None):
     now = time.time() if now is None else now
     # BEGIN IMMEDIATE serializes claims even across multiple web workers.
-    db.execute("BEGIN IMMEDIATE")
+    _begin_immediate(db)
     try:
         current = read(db)
         own = current and (current["host"], current["session"]) == (host, session)
@@ -62,7 +68,7 @@ def claim(db, host, session, role, now=None):
 
 def release(db, host, session):
     """Освободить аренду досрочно при штатном выходе или перезапуске владельца."""
-    db.execute("BEGIN IMMEDIATE")
+    _begin_immediate(db)
     try:
         current = read(db)
         if current and (current["host"], current["session"]) == (host, session):
@@ -76,7 +82,7 @@ def release(db, host, session):
 def renew(db, host, session, now=None):
     """Only successful uploads extend ownership; heartbeat alone is not health."""
     now = time.time() if now is None else now
-    db.execute("BEGIN IMMEDIATE")
+    _begin_immediate(db)
     try:
         current = read(db)
         if current and current["expires"] > now and (current["host"], current["session"]) == (host, session or LEGACY):
@@ -162,7 +168,16 @@ def effective_role(db, host, requested=None):
 
 
 def is_disabled(db, host):
-    return _kv_get(db, f"machine_disabled:{(host or '').strip()}") == "1"
+    raw = (host or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if _kv_get(db, f"machine_disabled:{raw}") == "1":
+        return True
+    if low != raw and _kv_get(db, f"machine_disabled:{low}") == "1":
+        return True
+    rows = db.execute("SELECT key, value FROM kv WHERE key LIKE 'machine_disabled:%'").fetchall()
+    return any(k.split(":", 1)[1].strip().lower() == low and v == "1" for k, v in rows)
 
 
 def set_primary(db, host):
@@ -172,13 +187,17 @@ def set_primary(db, host):
     host = (host or "").strip()
     if not host:
         raise ValueError("Укажите машину")
-    db.execute("BEGIN IMMEDIATE")
+    _begin_immediate(db)
     try:
         _kv_set(db, PRIMARY_KEY, host)
+        low = host.lower()
+        for (key,) in db.execute("SELECT key FROM kv WHERE key LIKE 'machine_disabled:%'").fetchall():
+            if key.split(":", 1)[1].strip().lower() == low:
+                _kv_set(db, key, "0")
         _kv_set(db, f"machine_disabled:{host}", "0")
         lease = read(db)
         if lease:
-            lease["role"] = "primary" if lease["host"].lower() == host.lower() else "standby"
+            lease["role"] = "primary" if lease["host"].lower() == low else "standby"
             _kv_set(db, KEY, json.dumps(lease))
         db.commit()
     except Exception:
@@ -196,11 +215,16 @@ def set_disabled(db, host, disabled):
         raise ValueError("Укажите машину")
     if disabled and effective_role(db, host) == "primary":
         raise ValueError("Приоритетную машину выключить нельзя — сначала назначьте основной другую")
-    db.execute("BEGIN IMMEDIATE")
+    _begin_immediate(db)
     try:
-        _kv_set(db, f"machine_disabled:{host}", "1" if disabled else "0")
+        low = host.lower()
+        val = "1" if disabled else "0"
+        for (key,) in db.execute("SELECT key FROM kv WHERE key LIKE 'machine_disabled:%'").fetchall():
+            if key.split(":", 1)[1].strip().lower() == low:
+                _kv_set(db, key, val)
+        _kv_set(db, f"machine_disabled:{host}", val)
         lease = read(db)
-        if disabled and lease and lease["host"].lower() == host.lower():
+        if disabled and lease and lease["host"].lower() == low:
             db.execute("DELETE FROM kv WHERE key=?", (KEY,))
         db.commit()
     except Exception:

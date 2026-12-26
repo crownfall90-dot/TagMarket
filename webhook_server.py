@@ -63,15 +63,25 @@ def ensure_token() -> str:
         return TOKEN
     TOKEN = secrets.token_urlsafe(24)
     path = os.getenv("ENV_FILE", ".env")
-    with open(path, "a", encoding="utf-8") as f:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
         f.write(f"\nWEBHOOK_TOKEN={TOKEN}\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
     log.warning("WEBHOOK_TOKEN не был задан, сгенерировал и дописал в %s", path)
     return TOKEN
 
 
+def portal_token() -> str:
+    """Отдельный токен для портальных вебхуков (/hook/*), если задан; иначе WEBHOOK_TOKEN."""
+    return os.getenv("PORTAL_WEBHOOK_TOKEN", "").strip() or TOKEN
+
+
 def webhook_urls(host: str) -> dict[str, str]:
-    t = ensure_token()
-    base = f"http://{host}:{PORT}/hook"
+    t = os.getenv("PORTAL_WEBHOOK_TOKEN", "").strip() or ensure_token()
+    base = f"https://{host}/tagmarkets/hook"
     return {
         "On Registration": (f"{base}/registration?token={t}&customer_no={{{{customer_no}}}}"
                             f"&fname={{{{fname}}}}&lname={{{{lname}}}}&email={{{{email}}}}"),
@@ -79,6 +89,16 @@ def webhook_urls(host: str) -> dict[str, str]:
                       f"&amount={{{{amount}}}}&currency={{{{currency}}}}"
                       f"&is_ftd={{{{is_ftd}}}}&tx_id={{{{tx_id}}}}"),
     }
+
+
+def _secret_matches(value, expected: str) -> bool:
+    if not expected or not isinstance(value, str) or not value:
+        return False
+    try:
+        supplied = value.encode("utf-8")
+    except UnicodeError:        # одиночные суррогаты из JSON или заголовка
+        return False
+    return secrets.compare_digest(supplied, expected.encode("utf-8"))
 
 
 def token_matches(value) -> bool:
@@ -90,13 +110,12 @@ def token_matches(value) -> bool:
     бросал TypeError (500 вместо 403). Пустая настройка не совпадает ни с
     чем — иначе отсутствующий токен «совпал» бы с незаданным.
     """
-    if not TOKEN or not isinstance(value, str) or not value:
-        return False
-    try:
-        supplied = value.encode("utf-8")
-    except UnicodeError:        # одиночные суррогаты из JSON или заголовка
-        return False
-    return secrets.compare_digest(supplied, TOKEN.encode("utf-8"))
+    return _secret_matches(value, TOKEN)
+
+
+def portal_token_matches(value) -> bool:
+    """Токен для /hook/*: PORTAL_WEBHOOK_TOKEN, если задан, иначе WEBHOOK_TOKEN."""
+    return _secret_matches(value, portal_token())
 
 
 async def handle(request: web.Request, kind: str, fmt) -> web.Response:
@@ -104,20 +123,25 @@ async def handle(request: web.Request, kind: str, fmt) -> web.Response:
     # выглядит как GET — принимаем оба и собираем параметры отовсюду
     row = dict(request.query)
     if request.method == "POST":
-        try:
-            row.update(await request.post())
-        except Exception:
+        if request.content_type == "application/json":
             try:
-                row.update(await request.json())
+                body = await request.json()
+                if isinstance(body, dict):
+                    row.update(body)
+            except Exception:
+                pass
+        else:
+            try:
+                row.update(await request.post())
             except Exception:
                 pass
 
-    if not token_matches(row.get("token")):
+    if not portal_token_matches(row.get("token")):
         log.warning("вебхук %s: неверный токен от %s", kind, request.remote)
         raise web.HTTPForbidden(text="bad token")
     row.pop("token", None)
     db = request.app[DB_KEY]
-    if kind == "registration":
+    if kind in ("lead", "registration"):
         # запоминаем ФИО клиента по кабинету здесь, а не только в fmt_lead —
         # депозит того же клиента приходит без имени вовсе (вебхук On Deposit
         # шлёт только customer_no), и это единственный источник, откуда его
@@ -149,8 +173,9 @@ async def handle(request: web.Request, kind: str, fmt) -> web.Response:
         recipient = os.getenv("FOUNDER_ID") or os.getenv("TELEGRAM_CHAT_ID", "")
         for event, event_key, delivery_type in queued:
             if delivery_type == "text" and recipient:
-                title = "Новая регистрация" if kind == "registration" else "Пополнение у гостя"
-                detail = partner.who(event) if kind == "registration" else \
+                is_reg = kind in ("lead", "registration")
+                title = "Новая регистрация" if is_reg else "Пополнение у гостя"
+                detail = partner.who(event) if is_reg else \
                     f"{partner.whose(event, db)[0]} · {partner.money(event)}"
                 partner.record_notification(db, recipient, event_key, kind, title, detail)
             _remember_wallet_income(db, kind, event)
@@ -224,7 +249,7 @@ OUTBOX_LOCK = web.AppKey("webhook_outbox_lock", asyncio.Lock)
 OUTBOX_TASK = web.AppKey("webhook_outbox_task", asyncio.Task)
 
 
-async def notify(app, text: str, markup: str = None) -> int | None:
+async def notify(app, text: str, markup: str = None, chat_id: str = None) -> int | None:
     """Шлёт уведомление в Telegram с повторами; возвращает id сообщения.
 
     Событие уже отмечено как увиденное в partner.unseen() до вызова notify()
@@ -233,11 +258,11 @@ async def notify(app, text: str, markup: str = None) -> int | None:
     прокси/Telegram терял депозит или вывод клиента насовсем, без следа даже
     в логах уровня ошибки.
     """
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
-    if not chat_id:
+    target_chat = str(chat_id or os.getenv("TELEGRAM_CHAT_ID", "")).strip()
+    if not target_chat:
         return None
     url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage"
-    data = {"chat_id": chat_id, "parse_mode": "HTML", "text": text}
+    data = {"chat_id": target_chat, "parse_mode": "HTML", "text": text}
     if markup:
         data["reply_markup"] = markup
     for attempt in range(1, NOTIFY_RETRIES + 1):
@@ -249,11 +274,16 @@ async def notify(app, text: str, markup: str = None) -> int | None:
                     except Exception:
                         return 0        # доставлено, но id не разобрать — править не выйдет
                 body = await resp.text()
+                if resp.status == 400 and "can't parse entities" in body.lower() and "parse_mode" in data:
+                    plain = re.sub(r"<[^>]+>", "", text)
+                    data = {k: v for k, v in data.items() if k != "parse_mode"}
+                    data["text"] = plain
+                    continue
                 raise RuntimeError(f"Telegram ответил {resp.status}: {body[:200]}")
         except Exception as e:
             if attempt == NOTIFY_RETRIES:
-                log.error("не доставил уведомление в Telegram за %d попыток, "
-                         "теряю: %s — %r", NOTIFY_RETRIES, e, text[:200])
+                log.error("не доставил уведомление в Telegram за %d попыток: %s (chat=%s)",
+                          NOTIFY_RETRIES, e, target_chat)
                 return None
             log.warning("не отправил в Telegram (попытка %d/%d): %s",
                        attempt, NOTIFY_RETRIES, e)
@@ -319,7 +349,7 @@ async def deliver_webhook_outbox(app) -> None:
                     own["feed"] = tuple(own["feed"])
                     delivered = await announce_own(app, own)
                 else:
-                    delivered = await notify(app, payload["text"]) is not None
+                    delivered = await notify(app, payload["text"], chat_id=payload.get("chat_id")) is not None
             except Exception:
                 log.exception("webhook outbox delivery failed")
                 delivered = False
@@ -523,16 +553,23 @@ async def agent_role_change(request):
     """
     check_token(request)
     data = await _agent_json(request)
-    host = _agent_host(data.get("host"), required=False) or "неизвестная машина"
+    host = _agent_host(data.get("host"), required=False)
+    session = data.get("session")
+    if session is not None and (not isinstance(session, str) or not 1 <= len(session) <= 128 or "\x00" in session):
+        return web.json_response({"ok": False, "error": "invalid agent identity"}, status=400)
     became = data.get("became")     # "active" | "standby"
     db = request.app[DB_KEY]
     if became == "active":
-        if not coordination.authorize(db, host, data.get("session")):
+        if not host:
+            return web.json_response({"ok": False, "error": "invalid agent identity"}, status=400)
+        if coordination.is_disabled(db, host):
+            return web.json_response({"ok": False, "error": "machine disabled by owner"}, status=409)
+        if not coordination.authorize(db, host, session):
             return web.json_response({"ok": False, "error": "not polling owner"}, status=409)
         partner.kv_set(db, "active_machine", host)
     elif became != "standby":
         return web.json_response({"ok": False, "error": "bad became"}, status=400)
-    log.info("смена роли: %s -> %s", host, became)
+    log.info("смена роли: %s -> %s", host or "неизвестная машина", became)
     return web.json_response({"ok": True})
 
 
@@ -817,18 +854,24 @@ async def agent_sync(request):
     except (ValueError, TypeError, KeyError, OverflowError) as e:
         raise web.HTTPBadRequest(text=f"bad payload: {e}")
     db = request.app[TRADES_KEY]
-    host, session = data.get("host"), data.get("session")
-    if (not isinstance(host, str) or not 1 <= len(host) <= 128
-            or (session is not None and (not isinstance(session, str) or not 16 <= len(session) <= 128))):
+    control_db = request.app[DB_KEY]
+    raw_host, session = data.get("host"), data.get("session")
+    host = _agent_host(raw_host, required=False)
+    if session is not None and (not host or not isinstance(session, str) or "\x00" in session or not 1 <= len(session) <= 128):
         raise web.HTTPBadRequest(text="invalid agent identity")
-    if coordination.is_disabled(request.app[DB_KEY], host):
+    if host and coordination.is_disabled(control_db, host):
         raise web.HTTPConflict(text="machine disabled by owner")
-    if not coordination.authorize(request.app[DB_KEY], host, session):
+    if session is not None:
+        if not coordination.permits(control_db, host, session):
+            raise web.HTTPConflict(text="polling lease lost")
+    elif not coordination.may_poll_anonymously(control_db):
         raise web.HTTPConflict(text="polling lease lost")
     try:
         login, state, deals, command_done, command_id = _sync_payload(data)
     except (ValueError, TypeError, KeyError, OverflowError) as e:
         raise web.HTTPBadRequest(text=f"bad payload: {e}")
+    if session is None and host and not coordination.authorize(control_db, host, None):
+        raise web.HTTPConflict(text="polling lease lost")
 
     reported_server = state["server"].strip()
     # имя владельца из MT5 необязательно: непригодное (не строка, слишком
@@ -848,7 +891,11 @@ async def agent_sync(request):
             all_accounts = accounts._read()
             changed = False
             for acc in all_accounts:
-                if int(acc.get("login", -1)) != login:
+                try:
+                    acc_login = int(acc.get("login", -1))
+                except (TypeError, ValueError):
+                    continue
+                if acc_login != login:
                     continue
                 if state["balance"] == 0 and acc.get("base") is not None:
                     since = datetime.fromisoformat(acc["base_at"]) if acc.get("base_at") else datetime(2000, 1, 1)
@@ -888,14 +935,7 @@ async def agent_sync(request):
         except Exception:
             log.exception("не отметил обновление TagMarket для живой синхронизации")
 
-    host = data.get("host")
     if host:
-        # какая машина реально опрашивает терминал прямо сейчас — для
-        # /agent/machines_status и machines_watchdog в bot.py. ВАЖНО: kv-таблица
-        # живёт в app[DB_KEY] (partner.open_db), а не в app[TRADES_KEY] (store.open_db,
-        # только сделки/состояние счетов, без таблицы kv вообще) — локальная
-        # `db` выше в этой функции указывает на trades, использовать её здесь
-        # означало бы падать с "no such table: kv" на каждый вызов с host
         kvdb = request.app[DB_KEY]
         partner.kv_set(kvdb, "active_machine", host)
         partner.kv_set(kvdb, f"machine_seen:{host}", utcnow().isoformat())
@@ -903,7 +943,7 @@ async def agent_sync(request):
         raw_role = str(data.get("role") or "").strip().lower()
         role = _normalize_machine_role(host, raw_role, kvdb)
         partner.kv_set(kvdb, f"machine_role:{host}", role)
-    coordination.renew(request.app[DB_KEY], data.get("host"), data.get("session"))
+        coordination.renew(kvdb, host, session)
     return web.json_response({"ok": True, "new": new})
 
 
@@ -912,10 +952,14 @@ def _candle_row(raw) -> dict:
         raise ValueError("candle: object required")
     time_text = _sync_text(raw.get("time"), "candle.time", 40)
     try:
-        datetime.fromisoformat(time_text)
+        parsed = datetime.fromisoformat(time_text.replace("Z", "+00:00"))
     except ValueError as exc:
         raise ValueError("candle.time: invalid ISO datetime") from exc
-    return {"time": time_text,
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    if not 2000 <= parsed.year <= 2100:
+        raise ValueError("candle.time: out of range")
+    return {"time": parsed.isoformat(),
             "open": _sync_number(raw.get("open"), "candle.open", nonnegative=True),
             "high": _sync_number(raw.get("high"), "candle.high", nonnegative=True),
             "low": _sync_number(raw.get("low"), "candle.low", nonnegative=True),
@@ -929,16 +973,18 @@ async def agent_candles(request):
         data = await request.json()
         if not isinstance(data, dict):
             raise ValueError("object required")
-        # Старые агенты не передают идентификатор для свечей. Новые не могут
-        # загрузить свечи после того, как их аренда была отозвана.
+        control_db = request.app[DB_KEY]
+        # Старые агенты не передают идентификатор для свечей; если аренда уже
+        # занята активной машиной, анонимную загрузку отсекаем.
         if "host" in data or "session" in data:
             host = _agent_host(data.get("host"))
             session = data.get("session")
-            if not isinstance(session, str) or not 16 <= len(session) <= 128:
+            if not isinstance(session, str) or "\x00" in session or not 1 <= len(session) <= 128:
                 raise ValueError("invalid agent identity")
-            control_db = request.app[DB_KEY]
             if coordination.is_disabled(control_db, host) or not coordination.permits(control_db, host, session):
                 raise web.HTTPConflict(text="polling lease lost")
+        elif not coordination.may_poll_anonymously(control_db):
+            raise web.HTTPConflict(text="polling lease lost")
         rows = data.get("candles")
         if not isinstance(rows, list) or len(rows) > 10000:
             raise ValueError("candles: list required")
@@ -947,9 +993,9 @@ async def agent_candles(request):
         raise web.HTTPBadRequest(text=f"bad payload: {e}")
     db = request.app[TRADES_KEY]
     try:
-        new = store.save_candles(db, candles)
-        store.trim_candles(db, commit=False)
-        db.commit()
+        with db:
+            new = store.save_candles(db, candles, commit=False)
+            store.trim_candles(db, commit=False)
     except sqlite3.DatabaseError as exc:
         log.warning("temporary database failure during candle sync: %s", exc)
         raise web.HTTPServiceUnavailable(text="database temporarily busy")
@@ -960,11 +1006,12 @@ async def agent_claim(request):
     check_token(request)
     try:
         data = await request.json()
-        host, session, role = data["host"], data["session"], data["role"]
-        if (not isinstance(host, str) or not 1 <= len(host) <= 128
-                or not isinstance(session, str) or not 16 <= len(session) <= 128
+        raw_host, session, role = data["host"], data["session"], data["role"]
+        if (not isinstance(raw_host, str) or "\x00" in raw_host or not 1 <= len(raw_host.strip()) <= 128
+                or not isinstance(session, str) or "\x00" in session or not 16 <= len(session) <= 128
                 or role not in ("primary", "standby")):
             raise ValueError("invalid agent identity")
+        host = raw_host.strip()
     except (ValueError, TypeError, KeyError):
         raise web.HTTPBadRequest(text="invalid agent identity")
     legacy = _clean_legacy_tasks(data.get("legacy_tasks"))
@@ -988,10 +1035,11 @@ async def agent_release(request):
     check_token(request)
     try:
         data = await request.json()
-        host, session = data["host"], data["session"]
-        if (not isinstance(host, str) or not 1 <= len(host) <= 128
-                or not isinstance(session, str) or not 16 <= len(session) <= 128):
+        raw_host, session = data["host"], data["session"]
+        if (not isinstance(raw_host, str) or "\x00" in raw_host or not 1 <= len(raw_host.strip()) <= 128
+                or not isinstance(session, str) or "\x00" in session or not 1 <= len(session) <= 128):
             raise ValueError("invalid agent identity")
+        host = raw_host.strip()
     except (ValueError, TypeError, KeyError):
         raise web.HTTPBadRequest(text="invalid agent identity")
     coordination.release(request.app[DB_KEY], host, session)

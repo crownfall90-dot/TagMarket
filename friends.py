@@ -228,7 +228,7 @@ def save_profile(db, uid, data):
         current["public"] = data["public"]
     if "about" in data:
         about = data["about"]
-        if about is not None and not isinstance(about, str):
+        if about is not None and (not isinstance(about, str) or "\x00" in about):
             raise ValueError("Описание — текст")
         about = " ".join((about or "").split())
         if len(about) > ABOUT_LIMIT:
@@ -268,6 +268,6 @@ def public_profile(db, viewer, friend):
                                      "currency": g["currency"], "progress": g["progress"], "done": g["done"]}
                                     for g in goals.overview(db, friend)["items"]]
         elif key == "spend":
-            data = spend.overview(db, friend)
+            data = spend.overview(db, friend, remind=False)
             out["sections"][key] = {"monthly": data["monthly"], "this_month": data["this_month"]}
     return out

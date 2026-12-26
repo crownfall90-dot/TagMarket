@@ -77,10 +77,21 @@ class Updater(private val activity: ComponentActivity, private val host: FrameLa
     private var stoppedAt = 0L                              // когда приложение ушло в фон
     private var stuck: Job? = null                          // установщик молчит — покажем «Скачать вручную»
 
+    private val receiverCallback: (Int, String?) -> Unit = { status, message ->
+        activity.runOnUiThread {
+            if (!activity.isFinishing && !activity.isDestroyed) onStatus(status, message)
+        }
+    }
+
     init {
-        UpdateReceiver.listener = { status, message -> activity.runOnUiThread { onStatus(status, message) } }
+        UpdateReceiver.listener = receiverCallback
         activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStop(owner: LifecycleOwner) { stoppedAt = System.currentTimeMillis() }
+            override fun onDestroy(owner: LifecycleOwner) {
+                stuck?.cancel()
+                stopWatchingNetwork()
+                if (UpdateReceiver.listener === receiverCallback) UpdateReceiver.listener = null
+            }
         })
         // пока приложение на экране — раз в минуту смотрим, не вышла ли новая версия
         if (BuildConfig.UPDATE_URL.isNotBlank()) activity.lifecycleScope.launch {
@@ -127,7 +138,7 @@ class Updater(private val activity: ComponentActivity, private val host: FrameLa
                 val release = withContext(Dispatchers.IO) { fetch() }
                 prefs.edit().putLong("checked", now).apply()
                 if (release.code > BuildConfig.VERSION_CODE) offer(release, required = true)
-                else if (!mandatory) hide()
+                else if (!mandatory || offered == null) hide()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -275,26 +286,20 @@ class Updater(private val activity: ComponentActivity, private val host: FrameLa
         notesVisible(false)
         state(release, activity.getString(R.string.update_downloading, megabytes(release.size)), busy = true)
         job = activity.lifecycleScope.launch {
+            var verified = false
             try {
                 val file = withContext(Dispatchers.IO) { download(release) }
                 withContext(Dispatchers.IO) { verify(release, file) }
+                verified = true
                 if (canInstall()) install(release, file) else askPermission(release, file)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: WrongSignature) {
-                reinstall(release)
+                // Никогда не предлагаем обход проверки подписи через браузер
+                fail(release = null, message = activity.getString(R.string.update_signature_mismatch), allowManual = false)
             } catch (e: Exception) {
-                fail(release, e.message ?: e.javaClass.simpleName)
+                fail(release = release, message = e.message ?: e.javaClass.simpleName, allowManual = verified)
             }
-        }
-    }
-
-    /** Эта копия подписана другим ключом: поверх неё обновление не встанет — только переустановка. */
-    private fun reinstall(release: Release) {
-        notesVisible(false)
-        state(release, activity.getString(R.string.update_reinstall), busy = false,
-            action = activity.getString(R.string.update_download)) {
-            runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.apk))) }
         }
     }
 
@@ -334,8 +339,11 @@ class Updater(private val activity: ComponentActivity, private val host: FrameLa
             }
             val json = JSONObject(text)
             val apk = json.getString("apk")
-            // APK — только из того же релиза, что и latest.json
-            require(apk.startsWith(BuildConfig.UPDATE_URL.substringBeforeLast('/') + "/")) { "чужая ссылка" }
+            // APK — строго одно имя файла из того же каталога релиза, без path traversal
+            val basePrefix = BuildConfig.UPDATE_URL.substringBefore('?').substringBeforeLast('/') + "/"
+            require(apk.startsWith(basePrefix)) { "чужая ссылка" }
+            val fileName = apk.removePrefix(basePrefix)
+            require(Regex("^[A-Za-z0-9._-]+\\.apk$").matches(fileName) && !fileName.contains("..")) { "чужая ссылка" }
             val sha = json.getString("sha256").lowercase()
             require(Regex("^[0-9a-f]{64}$").matches(sha)) { "нет контрольной суммы" }
             val notes = json.optJSONArray("notes")?.let { arr ->
@@ -358,26 +366,31 @@ class Updater(private val activity: ComponentActivity, private val host: FrameLa
             val total = conn.contentLengthLong.takeIf { it > 0 } ?: release.size
             require(total in 0..MAX_SIZE) { "слишком большой файл" }
             val tmp = File(dir, file.name + ".part")
-            conn.inputStream.use { input ->
-                tmp.outputStream().use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    var done = 0L
-                    var shown = -1
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        require(done <= MAX_SIZE) { "слишком большой файл" }
-                        val pct = if (total > 0) (done * 100 / total).toInt() else -1
-                        if (pct != shown) {
-                            shown = pct
-                            withContext(Dispatchers.Main) { progress(pct, total) }
+            try {
+                conn.inputStream.use { input ->
+                    tmp.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var done = 0L
+                        var shown = -1
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            require(done <= MAX_SIZE) { "слишком большой файл" }
+                            val pct = if (total > 0) (done * 100 / total).toInt() else -1
+                            if (pct != shown) {
+                                shown = pct
+                                withContext(Dispatchers.Main) { progress(pct, total) }
+                            }
                         }
                     }
                 }
+                check(tmp.renameTo(file)) { "не удалось сохранить файл" }
+            } catch (t: Throwable) {
+                tmp.delete()
+                throw t
             }
-            check(tmp.renameTo(file)) { "не удалось сохранить файл" }
             return file
         } finally {
             conn.disconnect()
@@ -400,34 +413,48 @@ class Updater(private val activity: ComponentActivity, private val host: FrameLa
     }
 
     @Suppress("DEPRECATION")
-    private fun signers(info: PackageInfo?): Set<String> {
+    private fun signers(info: PackageInfo?): Pair<Set<String>, Boolean> {
+        val multi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && info?.signingInfo?.hasMultipleSigners() == true
         val certs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             info?.signingInfo?.let { if (it.hasMultipleSigners()) it.apkContentsSigners else it.signingCertificateHistory }
+                ?: info?.signatures
         } else {
             info?.signatures
         }
-        return certs.orEmpty().map { cert ->
+        val hashes = certs.orEmpty().map { cert ->
             MessageDigest.getInstance("SHA-256").digest(cert.toByteArray()).joinToString("") { "%02x".format(it) }
         }.toSet()
+        return hashes to multi
     }
 
     @Suppress("DEPRECATION")
     private fun verify(release: Release, file: File) {
-        if (sha256(file) != release.sha256) {
+        if (!file.exists() || sha256(file) != release.sha256) {
             file.delete()
             error("файл повреждён, скачаем заново")
         }
         val pm = activity.packageManager
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) PackageManager.GET_SIGNING_CERTIFICATES
-        else PackageManager.GET_SIGNATURES
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        } else PackageManager.GET_SIGNATURES
         val archive = pm.getPackageArchiveInfo(file.path, flags) ?: run { file.delete(); error("файл не читается") }
-        require(archive.packageName == activity.packageName) { "это другое приложение" }
+        if (archive.packageName != activity.packageName) {
+            file.delete()
+            throw IllegalArgumentException("это другое приложение")
+        }
         val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) archive.longVersionCode else archive.versionCode.toLong()
-        require(code == release.code && code > BuildConfig.VERSION_CODE) { "не та версия" }
-        // подпись должна совпасть с установленной — иначе это не наша сборка
-        val mine = signers(pm.getPackageInfo(activity.packageName, flags))
-        val theirs = signers(archive)
-        if (mine.isNotEmpty() && theirs.isNotEmpty() && mine.intersect(theirs).isEmpty()) {
+        if (code != release.code || code <= BuildConfig.VERSION_CODE) {
+            file.delete()
+            throw IllegalArgumentException("не та версия")
+        }
+        // fail-closed: подпись обязана читаться и совпадать с установленной
+        val (mine, mineMulti) = signers(pm.getPackageInfo(activity.packageName, flags))
+        val (theirs, theirsMulti) = signers(archive)
+        val valid = mine.isNotEmpty() && theirs.isNotEmpty() && when {
+            mineMulti || theirsMulti -> mine == theirs
+            else -> mine.any { it in theirs }
+        }
+        if (!valid) {
             file.delete()
             throw WrongSignature()
         }
@@ -439,14 +466,24 @@ class Updater(private val activity: ComponentActivity, private val host: FrameLa
 
     private fun launchInstall(release: Release, file: File) {
         waiting = null
+        job?.cancel()
+        if (!file.exists()) {
+            start(release)
+            return
+        }
         job = activity.lifecycleScope.launch {
+            var verified = false
             try {
                 show(release)
+                withContext(Dispatchers.IO) { verify(release, file) }
+                verified = true
                 install(release, file)
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: WrongSignature) {
+                fail(release = null, message = activity.getString(R.string.update_signature_mismatch), allowManual = false)
             } catch (e: Exception) {
-                fail(release, e.message ?: e.javaClass.simpleName)
+                fail(release = release, message = e.message ?: e.javaClass.simpleName, allowManual = verified)
             }
         }
     }
@@ -462,26 +499,47 @@ class Updater(private val activity: ComponentActivity, private val host: FrameLa
         }
         withContext(Dispatchers.IO) {
             val installer = activity.packageManager.packageInstaller
+            val size = file.length()
+            require(size > 0L && size <= MAX_SIZE) { "файл повреждён" }
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
                 setAppPackageName(activity.packageName)
-                setSize(file.length())
+                setSize(size)
                 setInstallReason(PackageManager.INSTALL_REASON_USER)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
                 }
             }
             val id = installer.createSession(params)
-            installer.openSession(id).use { session ->
-                file.inputStream().use { input ->
-                    session.openWrite("platformer.apk", 0, file.length()).use { out ->
-                        input.copyTo(out)
-                        session.fsync(out)
+            var committed = false
+            try {
+                installer.openSession(id).use { session ->
+                    val md = MessageDigest.getInstance("SHA-256")
+                    file.inputStream().use { input ->
+                        session.openWrite("platformer.apk", 0, size).use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                md.update(buf, 0, n)
+                                out.write(buf, 0, n)
+                            }
+                            session.fsync(out)
+                        }
                     }
+                    val writtenSha = md.digest().joinToString("") { "%02x".format(it) }
+                    if (writtenSha != release.sha256) {
+                        file.delete()
+                        error("файл изменился во время установки")
+                    }
+                    val intent = Intent(activity, UpdateReceiver::class.java).setPackage(activity.packageName)
+                    val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                        (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
+                    session.commit(PendingIntent.getBroadcast(activity, id, intent, flags).intentSender)
+                    committed = true
                 }
-                val intent = Intent(activity, UpdateReceiver::class.java).setPackage(activity.packageName)
-                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-                    (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
-                session.commit(PendingIntent.getBroadcast(activity, id, intent, flags).intentSender)
+            } catch (t: Throwable) {
+                if (!committed) runCatching { installer.abandonSession(id) }
+                throw t
             }
         }
     }
@@ -492,7 +550,7 @@ class Updater(private val activity: ComponentActivity, private val host: FrameLa
             PackageInstaller.STATUS_PENDING_USER_ACTION, PackageInstaller.STATUS_SUCCESS -> Unit
             // нажали «Отмена» в окне Android — обновление обязательное, предлагаем снова
             PackageInstaller.STATUS_FAILURE_ABORTED -> offered?.let { offer(it, mandatory) }
-            else -> fail(offered, message ?: "ошибка $status")
+            else -> fail(offered, message ?: "ошибка $status", allowManual = offered != null)
         }
     }
 
@@ -569,13 +627,14 @@ class Updater(private val activity: ComponentActivity, private val host: FrameLa
         }
     }
 
-    private fun fail(release: Release?, message: String) {
+    private fun fail(release: Release?, message: String, allowManual: Boolean = false) {
         stuck?.cancel()
         prefs.edit().putLong("checked", 0L).apply()            // в следующий раз проверим сразу
         if (overlay == null && release != null) show(release)
         notesVisible(false)
         state(null, activity.getString(R.string.update_failed, message), busy = false,
-            action = activity.getString(R.string.update_retry), manual = release) {
+            action = activity.getString(R.string.update_retry),
+            manual = if (allowManual) release else null) {
             if (release != null) start(release) else hide()
         }
     }

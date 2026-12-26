@@ -26,6 +26,8 @@ def _lazy_aiogram() -> None:
     skipped = []
 
     def skip(cls, *args, **kwargs):
+        if not getattr(cls, "__module__", "").startswith("aiogram."):
+            return original.__get__(cls, type)(*args, **kwargs)
         namespaces.update(kwargs.get("_types_namespace") or {})
         skipped.append((cls, args, kwargs))
         return None
@@ -53,7 +55,10 @@ def _few_malloc_arenas() -> None:
         return
     import ctypes
     try:
-        ctypes.CDLL("libc.so.6").mallopt(-8, 2)   # M_ARENA_MAX
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
+        libc.mallopt.restype = ctypes.c_int
+        libc.mallopt(-8, 2)   # M_ARENA_MAX
     except (OSError, AttributeError):
         pass
 

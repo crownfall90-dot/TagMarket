@@ -689,12 +689,20 @@ def wipe_user(db, uid) -> dict:
     """
     kv_set(db, f"left:{uid}", "1")          # перекрывает даже список в .env
     kv_del_exact(db, f"guest:{uid}")
-    try:                                    # приложение для Android больше не впустит
+    try:                                    # приложение для Android и ключи синхронизации больше не впустят
         import devices
         devices.setup(db)
         devices.revoke(db, uid)
+        with db:
+            db.execute("DELETE FROM app_pairing WHERE owner_id=?", (str(uid),))
     except Exception:
         log.exception("не отозвал устройства пользователя")
+    try:
+        import activity
+        activity.setup(db)
+        activity.revoke_token(db, uid)
+    except Exception:
+        log.exception("не отозвал ключ синхронизации пользователя")
 
     killed = 0
     for token, inv in invite_list(db, uid):
@@ -1281,7 +1289,8 @@ def guest_view(db, owner, uid, expand_take: bool = False) -> tuple[str, InlineKe
         out.append("\n<b>📊 Заработок</b>")
         out.append(trades.quote(period.split("\n")))
 
-    rows.append([InlineKeyboardButton(text="🚪 Убрать доступ", callback_data=f"cfg:guestkill:{uid}"),
+    since_token = hashlib.sha256((kv_get(db, f"guest_since:{uid}") or "").encode()).hexdigest()[:10]
+    rows.append([InlineKeyboardButton(text="🚪 Убрать доступ", callback_data=f"cfg:guestkill:{uid}:{since_token}"),
                 InlineKeyboardButton(text="↩︎ Назад", callback_data="cfg:guests")])
     out.append("\n<i>«Забрать» удалит счёт у него, у тебя он останется. "
                "«Убрать доступ» закроет вход и сотрёт все копии.</i>")
@@ -2746,9 +2755,15 @@ async def main():
 
     @dp.callback_query(F.data.startswith("cfg:guestkill:"))
     async def cfg_guest_kill(cb: CallbackQuery):
-        uid = cb.data.split(":", 2)[2]
+        parts = cb.data.split(":", 3)
+        uid = parts[2]
+        btn_gen = parts[3] if len(parts) > 3 else ""
         if str(kv_get(db, f"guest_by:{uid}")) != str(cb.from_user.id):
             await cb.answer("Это не твой гость", show_alert=True)   # чужих не трогаем
+            return
+        cur_gen = hashlib.sha256((kv_get(db, f"guest_since:{uid}") or "").encode()).hexdigest()[:10]
+        if btn_gen and btn_gen != cur_gen:
+            await cb.answer("Кнопка устарела — откройте карточку гостя заново", show_alert=True)
             return
         who = kv_get(db, f"guest_name:{uid}") or uid
         try:

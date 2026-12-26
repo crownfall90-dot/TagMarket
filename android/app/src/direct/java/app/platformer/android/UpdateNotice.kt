@@ -43,15 +43,26 @@ object UpdateNotice {
     }
 
     private fun fetch(): JSONObject? = runCatching {
-        val conn = (URL(BuildConfig.UPDATE_URL + "?t=" + System.currentTimeMillis() / 60_000).openConnection() as HttpURLConnection).apply {
+        require(BuildConfig.UPDATE_URL.startsWith("https://"))
+        val sep = if ('?' in BuildConfig.UPDATE_URL) '&' else '?'
+        val conn = (URL("${BuildConfig.UPDATE_URL}${sep}t=${System.currentTimeMillis() / 60_000}").openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 15_000
             setRequestProperty("User-Agent", "PlatformerAndroid/${BuildConfig.VERSION_NAME}")
         }
         try {
             if (conn.responseCode != 200) return null
-            val text = conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
-            require(text.length <= 64 * 1024)
+            val text = conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    require(out.size() <= 64 * 1024)
+                }
+                out.toString(Charsets.UTF_8.name())
+            }
             JSONObject(text)
         } finally {
             conn.disconnect()

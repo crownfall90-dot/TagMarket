@@ -477,7 +477,13 @@ def tag_forecast(days, start, target):
     counts = {key: weekdays_between(start, when) for key, when in dates.items()}
     multipliers = {}
     for key, count in counts.items():
-        value = (1 + stats["average_daily_return"]) ** count if stats["sufficient"] else None
+        if stats["sufficient"]:
+            try:
+                value = (1 + stats["average_daily_return"]) ** count
+            except OverflowError:
+                value = None
+        else:
+            value = None
         multipliers[key] = value if value is not None and math.isfinite(value) else None
     return {**stats, "until": target.isoformat(), "trading_days": counts, "multipliers": multipliers,
             "model": "compound_average_daily_return"}
@@ -805,6 +811,8 @@ CONTRACT_STEPS = (30, 7, 1)     # за сколько дней до конца �
 
 
 def _money(value, currency):
+    if value is None:
+        return f"— {currency}"
     return f"{value:,.2f}".replace(",", " ") + f" {currency}"
 
 
@@ -813,6 +821,7 @@ def check_contract_terms(db):
 
     Каждое событие создаётся один раз (event_key). Если срок поставили уже внутри окна,
     уходит ближайший из пройденных порогов, а не все сразу."""
+    import html
     import partner
     on = today()
     sent = []
@@ -841,12 +850,13 @@ def check_contract_terms(db):
                 title = f"До конца контракта {left} дн.: {title_name}"
                 body = (f"Окончание {date.fromisoformat(end).strftime('%d.%m.%Y')}. К этой дате будет "
                         f"{_money(account['contract_final'], currency)}, доход {_money(account['contract_income'], currency)}.")
-            if account.get("contract_final_alt") is not None:
+            if account.get("contract_final_alt") is not None and account.get("contract_difference") is not None:
                 mode = "без капитализации" if account["contract_capitalization"] else "с капитализацией"
                 body += f" {mode.capitalize()} было бы {_money(account['contract_final_alt'], currency)} (разница {_money(account['contract_difference'], currency)})."
             key = f"contract:{account['id']}:{end}:{step}"
             if partner.record_notification(db, owner, key, "contract", title, body):
-                partner.enqueue_webhook_delivery(db, key, {"type": "text", "text": f"📅 <b>{title}</b>\n\n{body}"})
+                tg_text = f"📅 <b>{html.escape(title)}</b>\n\n{html.escape(body)}"
+                partner.enqueue_webhook_delivery(db, key, {"type": "text", "text": tg_text, "chat_id": str(owner)})
                 sent.append(key)
     db.commit()
     return sent
@@ -857,6 +867,7 @@ ANNOUNCE_KEY = "announce:contract-term"
 
 def announce_contract_term(db):
     """Один раз сообщает владельцам проектов (бот + пуш), что у аккаунта можно задать срок контракта."""
+    import html
     import partner
     title = "Новое: срок контракта у аккаунта"
     body = ("В аккаунте проекта теперь можно указать дату окончания начислений. Приложение покажет, сколько "
@@ -866,7 +877,8 @@ def announce_contract_term(db):
     for (owner,) in db.execute("SELECT DISTINCT owner_id FROM projects").fetchall():
         key = f"{ANNOUNCE_KEY}:{owner}"
         if partner.record_notification(db, owner, key, "announce", title, body):
-            partner.enqueue_webhook_delivery(db, key, {"type": "text", "text": f"🆕 <b>{title}</b>\n\n{body}"})
+            tg_text = f"🆕 <b>{html.escape(title)}</b>\n\n{html.escape(body)}"
+            partner.enqueue_webhook_delivery(db, key, {"type": "text", "text": tg_text, "chat_id": str(owner)})
             sent.append(owner)
     db.commit()
     return sent

@@ -163,8 +163,13 @@ def main() -> int:
             if fcm:
                 # ключ Firebase из секрета GitHub: файл только для владельца, на сервере сразу удаляется
                 key_file = Path(tmp) / "fcm.json"
-                key_file.write_text(fcm, encoding="utf-8")
-                key_file.chmod(0o600)
+                fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(fcm)
+                try:
+                    key_file.chmod(0o600)
+                except OSError:
+                    pass
                 subprocess.run(["scp", "-q", "-p", *options, str(key_file), f"{host}:{fcm_remote}"], check=True)
                 extra = [fcm_remote]
             print("Сервер проверяет и ставит (тесты, снимок для отката)…\n", flush=True)

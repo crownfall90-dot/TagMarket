@@ -149,7 +149,11 @@ def validate_init_data(raw, token, now=None):
     secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
     check = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
     expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, supplied):
+    try:
+        ok_sig = hmac.compare_digest(expected.encode("utf-8"), str(supplied).encode("utf-8"))
+    except UnicodeError:
+        ok_sig = False
+    if not ok_sig:
         raise ValueError("Подпись Telegram недействительна")
     age = now - int(data.get("auth_date", "0"))
     if age < -30 or age > MAX_AUTH_AGE:
@@ -165,6 +169,42 @@ def device_token(request):
     auth = request.headers.get("Authorization", "")
     token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
     return token if token.startswith(devices.TOKEN_PREFIX) else None
+
+
+def _is_allowed_user(db, uid) -> bool:
+    uid = str(uid)
+    if partner.kv_get(db, f"left:{uid}") == "1":
+        return False
+    allowed = {x.strip() for x in os.getenv("ALLOWED_USERS", "").split(",") if x.strip()}
+    if allowed and uid not in allowed and partner.kv_get(db, f"guest:{uid}") != "1":
+        return False
+    return True
+
+
+def _client_ip(request) -> str:
+    remote = request.remote or "?"
+    if remote in ("127.0.0.1", "::1"):
+        real_ip = (request.headers.get("X-Real-IP") or "").strip()
+        if real_ip and len(real_ip) <= 64:
+            return real_ip
+        xff = (request.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1][:64]
+    return remote
+
+
+def _rate_check(key: str, limit: int, message: str) -> None:
+    now = time.monotonic()
+    start, count = _rates.pop(key, (now, 0))
+    if now - start >= 60:
+        start, count = now, 0
+    _rates[key] = (start, count + 1)
+    while len(_rates) > 4096:
+        _rates.popitem(last=False)
+    if count >= limit:
+        raise web.HTTPTooManyRequests(text=message)
 
 
 def authorize(request):
@@ -184,21 +224,22 @@ def authorize(request):
         except (ValueError, TypeError, KeyError, AttributeError):
             raise web.HTTPUnauthorized(text="Откройте приложение заново через Telegram")
     uid = str(user["id"])
-    allowed = {x.strip() for x in os.getenv("ALLOWED_USERS", "").split(",") if x.strip()}
-    if (partner.kv_get(db, f"left:{uid}") == "1" or
-            (allowed and uid not in allowed and partner.kv_get(db, f"guest:{uid}") != "1")):
+    if not _is_allowed_user(db, uid):
         raise web.HTTPForbidden(text="Доступ закрыт. Запросите приглашение в боте")
-    now = time.monotonic()
-    start, count = _rates.pop(uid, (now, 0))
-    if now - start >= 60:
-        start, count = now, 0
-    _rates[uid] = (start, count + 1)
-    while len(_rates) > 4096:
-        _rates.popitem(last=False)
-    if count >= 120:
-        raise web.HTTPTooManyRequests(text="Слишком много запросов. Подождите минуту")
+    _rate_check(uid, 120, "Слишком много запросов. Подождите минуту")
     request[UID_KEY] = uid
     return uid, user
+
+
+def _apply_security_headers(request, response) -> None:
+    if "/api/" in request.path:
+        response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
 
 
 @web.middleware
@@ -207,6 +248,7 @@ async def api_errors(request, handler):
         response = await handler(request)
     except web.HTTPException as exc:
         if "/api/" not in request.path:
+            _apply_security_headers(request, exc)
             raise
         response = web.json_response({"error": exc.text}, status=exc.status)
     except (ValueError, TypeError, KeyError):
@@ -223,14 +265,7 @@ async def api_errors(request, handler):
             raise
         logging.getLogger("miniapp").exception("API request failed: %s", request.path)
         response = web.json_response({"error": "Не удалось выполнить запрос. Повторите позже"}, status=500)
-    if "/api/" in request.path:
-        response.headers["Cache-Control"] = "no-store"
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
-    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+    _apply_security_headers(request, response)
     return response
 
 
@@ -451,8 +486,13 @@ async def onboarding_progress(request):
 def report_period(query):
     period = query.get("period", "month")
     if period == "custom":
-        since = datetime.combine(date.fromisoformat(query["from"]), datetime.min.time())
-        until = datetime.combine(date.fromisoformat(query["to"]), datetime.max.time())
+        from_day = date.fromisoformat(query["from"])
+        to_day = date.fromisoformat(query["to"])
+        if not (date(2000, 1, 1) <= from_day <= date(2100, 12, 31)
+                and date(2000, 1, 1) <= to_day <= date(2100, 12, 31)):
+            raise ValueError("invalid period")
+        since = datetime.combine(from_day, datetime.min.time())
+        until = datetime.combine(to_day, datetime.max.time())
         if since > until:
             raise ValueError("invalid period")
         return "Выбранный период", since, until
@@ -503,11 +543,14 @@ def report_timeline(chart, since, until, state=None, rows=(), retained_from=None
             after[day] = after.get(day, 0) + row["net"]
     balance = state.get("balance") if synced else None
     result = []
-    cursor = synced.date() if synced else end
-    # Walk back through retained raw operations, not net-income/fee estimates.
-    while cursor > end:
-        balance -= after.get(cursor, 0)
-        cursor -= timedelta(days=1)
+    if balance is not None and synced and end >= history_from:
+        cursor = synced.date()
+        # Walk back through retained raw operations, not net-income/fee estimates.
+        while cursor > end:
+            balance -= after.get(cursor, 0)
+            cursor -= timedelta(days=1)
+    else:
+        balance = None
     day = end
     while day >= start:
         known = synced and history_from <= day <= synced.date() and balance is not None and balance >= 0
@@ -515,6 +558,8 @@ def report_timeline(chart, since, until, state=None, rows=(), retained_from=None
         result.append({"day": key, "value": chart.get(key, 0), "balance": round(balance, 2) if known else None})
         if balance is not None:
             balance -= after.get(day, 0)
+        if day == date.min:
+            break
         day -= timedelta(days=1)
     return list(reversed(result))
 
@@ -836,9 +881,13 @@ def trade_pairs(rows: list[dict]) -> list[dict]:
 
 def bounded_text(data, key, maximum=64, required=False):
     value = data.get(key, "")
-    if not isinstance(value, str) or len(value) > maximum or (required and not value.strip()):
+    if not isinstance(value, str) or "\x00" in value or len(value) > maximum or (required and not value.strip()):
         raise ValueError(key)
     return value.strip()
+
+
+MAX_ACCOUNTS_PER_USER = 25
+MAX_PENDING_ACCOUNTS_PER_USER = 3
 
 
 async def add_account(request):
@@ -865,12 +914,21 @@ async def add_account(request):
         server = known or "TMFinancials-Server"
     # Keep the global claim check and write in one cross-process transaction.
     # account_lock.locked is reentrant for accounts.add() in this thread.
+    tdb = request.app[TRADES_KEY]
     with locked(accounts.PATH):
-        if any(int(a["login"]) == login for a in accounts.load()):
+        all_accs = accounts.load()
+        if any(int(a["login"]) == login for a in all_accs):
             raise web.HTTPConflict(text="Счёт уже подключён. Попросите владельца прислать приглашение")
         # Do not reveal abandoned trading history until credentials are verified.
-        if store.get_state(request.app[TRADES_KEY], login):
+        if store.get_state(tdb, login):
             raise web.HTTPConflict(text="Для повторного подключения этого счёта обратитесь к владельцу бота")
+        own_accs = [a for a in all_accs if str(a["owner"]) == uid and not a.get("shared_by")]
+        if not logic.is_founder(uid):
+            if len(own_accs) >= MAX_ACCOUNTS_PER_USER:
+                raise web.HTTPBadRequest(text=f"Можно подключить не больше {MAX_ACCOUNTS_PER_USER} счетов")
+            pending_count = sum(1 for a in own_accs if not store.get_state(tdb, a["login"]))
+            if pending_count >= MAX_PENDING_ACCOUNTS_PER_USER:
+                raise web.HTTPBadRequest(text="Сначала дождитесь подключения уже добавленных счетов")
         accounts.add({"owner": uid, "login": login, "server": server,
             "name": bounded_text(data, "name", 48, True),
             "strategy": bounded_text(data, "name", 48, True),
@@ -933,7 +991,8 @@ def check_account_terms(db):
                 body = "Вклад продолжает работать." if keep else "Контракт аннулирован, счёт в архиве."
         key = f"tagterm:{acc['login']}:{end}:{step}"
         if partner.record_notification(db, owner, key, "contract", title, body):
-            partner.enqueue_webhook_delivery(db, key, {"type": "text", "text": f"📅 <b>{title}</b>\n\n{body}"})
+            tg_text = f"📅 <b>{html.escape(title)}</b>\n\n{html.escape(body)}"
+            partner.enqueue_webhook_delivery(db, key, {"type": "text", "text": tg_text, "chat_id": owner})
             sent.append(key)
     db.commit()
     return sent
@@ -999,6 +1058,8 @@ def _change_account(uid, login, method, data, db=None):
             if data["base"] is None:
                 changes.update(base=None, base_at=None)
             else:
+                if isinstance(data["base"], bool):
+                    raise ValueError("base")
                 value = float(data["base"])
                 if not math.isfinite(value) or not 0 <= value <= 1e12:
                     raise ValueError("base")
@@ -1133,6 +1194,9 @@ async def guest_detail(request):
     return web.json_response({"report": plain_report(text)})
 
 
+RESTART_COOLDOWN = 180  # секунд между перезапусками общего терминала для не-основателя
+
+
 async def action(request):
     uid, _ = authorize(request)
     db = request.app[DB_KEY]
@@ -1142,7 +1206,19 @@ async def action(request):
         acc = owned(uid, mt5_login(data.get("login")))
         if acc.get("shared_by"):
             raise web.HTTPForbidden(text="Общий терминал недоступен для управления гостю")
+        if not logic.is_founder(uid):
+            if not store.get_state(request.app[TRADES_KEY], acc["login"]):
+                raise web.HTTPForbidden(text="Перезапуск доступен только для подключённых счетов")
+            last_restart = partner.kv_get(db, "terminal_restart_at")
+            if last_restart:
+                try:
+                    age = time.time() - float(last_restart)
+                    if age < RESTART_COOLDOWN:
+                        raise web.HTTPTooManyRequests(text="Перезапуск терминала уже запрашивался недавно")
+                except ValueError:
+                    pass
         store.set_command(request.app[TRADES_KEY], acc["login"], "restart_terminal")
+        partner.kv_set(db, "terminal_restart_at", str(time.time()))
         partner.kv_set(db, f"restart_asked:{uid}", "1")
     elif kind == "update_alerts" and logic.is_founder(uid):
         if type(data.get("value")) is not bool:
@@ -1439,7 +1515,8 @@ async def static(request):
     response.headers["Cache-Control"] = "no-cache"
     response.headers["Content-Security-Policy"] = ("default-src 'self'; script-src 'self' https://telegram.org; "
         "style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; "
-        "connect-src 'self'; base-uri 'none'; object-src 'none'")
+        "connect-src 'self'; base-uri 'none'; object-src 'none'; "
+        "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org")
     return response
 
 
@@ -1603,15 +1680,9 @@ async def activity_sync(request):
     db = request.app[DB_KEY]
     # приложение для Android шлёт шаги из Health Connect со своим токеном устройства
     owner = devices.owner_for(db, key) or activity.owner_for(db, key)
-    if owner is None or partner.kv_get(db, f"left:{owner}") == "1":
+    if owner is None or not _is_allowed_user(db, owner):
         raise web.HTTPUnauthorized(text="Ключ синхронизации не подходит — создайте новый в приложении")
-    now = time.monotonic()
-    start, count = _rates.pop(f"sync:{owner}", (now, 0))
-    if now - start >= 60:
-        start, count = now, 0
-    _rates[f"sync:{owner}"] = (start, count + 1)
-    if count >= 30:
-        raise web.HTTPTooManyRequests(text="Слишком часто — достаточно раза в несколько минут")
+    _rate_check(f"sync:{owner}", 30, "Слишком часто — достаточно раза в несколько минут")
     if request.content_type in ("application/x-www-form-urlencoded", "multipart/form-data"):
         payload = {k: v for k, v in (await request.post()).items() if isinstance(v, str)}
     else:
@@ -1649,6 +1720,8 @@ async def spend_api(request):
 
 
 LIVE_WAIT = 25          # секунд держим запрос /api/live, если ничего не меняется
+MAX_LIVE_PER_USER = 4
+_live_active: dict[str, int] = {}
 
 
 async def live_api(request):
@@ -1660,12 +1733,22 @@ async def live_api(request):
         since = int(request.query.get("rev", "-1"))
     except ValueError:
         raise web.HTTPBadRequest(text="rev")
-    latest, changed = live.state(db, uid, max(since, 0))
-    deadline = time.monotonic() + LIVE_WAIT
-    while since >= 0 and latest <= since and time.monotonic() < deadline:
-        await asyncio.sleep(1)
-        latest, changed = live.state(db, uid, since)
-    return web.json_response({"rev": max(latest, since, 0), "changed": changed if since >= 0 and latest > since else []})
+    if _live_active.get(uid, 0) >= MAX_LIVE_PER_USER:
+        raise web.HTTPTooManyRequests(text="Слишком много одновременных подключений")
+    _live_active[uid] = _live_active.get(uid, 0) + 1
+    try:
+        latest, changed = live.state(db, uid, max(since, 0))
+        deadline = time.monotonic() + LIVE_WAIT
+        while since >= 0 and latest <= since and time.monotonic() < deadline:
+            await asyncio.sleep(1)
+            latest, changed = live.state(db, uid, since)
+        return web.json_response({"rev": max(latest, since, 0), "changed": changed if since >= 0 and latest > since else []})
+    finally:
+        left = _live_active.get(uid, 1) - 1
+        if left > 0:
+            _live_active[uid] = left
+        else:
+            _live_active.pop(uid, None)
 
 
 @web.middleware
@@ -1680,18 +1763,12 @@ async def live_marks(request, handler):
 
 async def device_pair(request):
     """Приложение для Android: код из бота (/app) → токен устройства. Без Telegram, с ограничением частоты."""
-    ip = request.remote or "?"
-    now = time.monotonic()
-    start, count = _rates.pop(f"pair:{ip}", (now, 0))
-    if now - start >= 60:
-        start, count = now, 0
-    _rates[f"pair:{ip}"] = (start, count + 1)
-    if count >= 10:
-        raise web.HTTPTooManyRequests(text="Слишком много попыток. Подождите минуту")
+    ip = _client_ip(request)
+    _rate_check(f"pair:{ip}", 10, "Слишком много попыток. Подождите минуту")
     data = await json_object(request)
     db = request.app[DB_KEY]
     result = _section_call(lambda: devices.pair(db, data.get("code"), data.get("name")))
-    if partner.kv_get(db, f"left:{result['owner']}") == "1":
+    if not _is_allowed_user(db, result["owner"]):
         devices.revoke(db, result["owner"])
         raise web.HTTPForbidden(text="Доступ закрыт. Запросите приглашение в боте")
     return web.json_response({"token": result["token"], "device_id": result["device_id"]}, status=201)
@@ -1840,15 +1917,9 @@ async def banks_sync(request):
         key = auth[7:].strip()
     db = request.app[DB_KEY]
     owner = activity.owner_for(db, key)
-    if owner is None or partner.kv_get(db, f"left:{owner}") == "1":
+    if owner is None or not _is_allowed_user(db, owner):
         raise web.HTTPUnauthorized(text="Ключ синхронизации не подходит — создайте новый в приложении")
-    now = time.monotonic()
-    start, count = _rates.pop(f"bank:{owner}", (now, 0))
-    if now - start >= 60:
-        start, count = now, 0
-    _rates[f"bank:{owner}"] = (start, count + 1)
-    if count >= 60:
-        raise web.HTTPTooManyRequests(text="Слишком часто")
+    _rate_check(f"bank:{owner}", 60, "Слишком часто")
     if request.content_type in ("application/x-www-form-urlencoded", "multipart/form-data"):
         body = {k: v for k, v in (await request.post()).items() if isinstance(v, str)}
     else:
@@ -1912,9 +1983,10 @@ STATION_DEFAULTS = {"home": list(STATION_CHOICES["home"]),
 
 
 _tag_cache = OrderedDict()      # uid -> (month, today, currency): TagMarket для баланса жизни между обновлениями
+_UNSET = object()
 
 
-def insights_for(db, uid, display="USD", rates=None, tag=None):
+def insights_for(db, uid, display="USD", rates=None, tag=_UNSET):
     """Баланс жизни пользователя по его данным; любой сбой не должен ломать приложение."""
     def conv(value, cur):
         if value is None:
@@ -1930,7 +2002,9 @@ def insights_for(db, uid, display="USD", rates=None, tag=None):
             daily = p["daily_income"] if not p["calculation_limited"] else None
             projects.append({"name": p["name"], "paused": p["paused"], "hidden": p["hidden"], "income_starts": p["income_starts"],
                              "daily_income": conv(daily, p["currency"]) if daily is not None else None})
-        if tag is not None:
+        if tag is None:
+            _tag_cache.pop(str(uid), None)
+        elif tag is not _UNSET:
             _tag_cache[str(uid)] = tag
             while len(_tag_cache) > 4096:
                 _tag_cache.popitem(last=False)

@@ -350,16 +350,26 @@ def is_health_connect(payload):
                                           or ("app_version" in payload and "timestamp" in payload))
 
 
+MAX_HC_BATCH = 2000
+MAX_WORKOUTS_PER_DAY = 50
+
+
 def ingest_health_connect(db, owner, payload):
     touched, skipped = set(), []
     owner = str(owner)
+    deleted_items = payload.get("deleted") or []
+    step_items = payload.get("steps") or []
+    if not isinstance(deleted_items, list) or not isinstance(step_items, list):
+        raise ValueError("Некорректный формат Health Connect")
+    if len(deleted_items) > MAX_HC_BATCH or len(step_items) > MAX_HC_BATCH:
+        raise ValueError(f"За раз — не больше {MAX_HC_BATCH} записей")
     with db:
-        for gone in payload.get("deleted") or []:
+        for gone in deleted_items:
             if isinstance(gone, dict) and gone.get("type") == "steps" and isinstance(gone.get("id"), str) and gone["id"]:
                 for (day,) in db.execute("SELECT day FROM activity_hc_steps WHERE owner_id=? AND rid=?", (owner, gone["id"])).fetchall():
                     touched.add(day)
                 db.execute("DELETE FROM activity_hc_steps WHERE owner_id=? AND rid=?", (owner, gone["id"]))
-        for item in payload.get("steps") or []:
+        for item in step_items:
             if not isinstance(item, dict):
                 continue
             meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
@@ -421,7 +431,10 @@ def ingest(db, owner, payload):
                 saved.setdefault(day, {})[kind] = value
             except ValueError:
                 skipped.append(f"{day}:{kind}")
-        for workout in batch.get("workouts") or []:
+        raw_workouts = batch.get("workouts") or []
+        if not isinstance(raw_workouts, list) or len(raw_workouts) > MAX_WORKOUTS_PER_DAY:
+            raise ValueError(f"Не больше {MAX_WORKOUTS_PER_DAY} тренировок за день")
+        for workout in raw_workouts:
             if not isinstance(workout, dict):
                 continue
             minutes = loose_number(workout.get("minutes", workout.get("duration")))

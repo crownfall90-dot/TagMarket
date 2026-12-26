@@ -7,12 +7,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.view.ViewGroup
@@ -131,7 +133,10 @@ class MainActivity : ComponentActivity() {
                     onCheckUpdate = {
                         runOnUiThread {
                             val report: (String) -> Unit = { status ->
-                                web.evaluateJavascript("window.onPlatformerUpdate&&window.onPlatformerUpdate('$status')", null)
+                                if (!isFinishing && !isDestroyed && ::web.isInitialized) {
+                                    val quoted = org.json.JSONObject.quote(status)
+                                    web.evaluateJavascript("window.onPlatformerUpdate&&window.onPlatformerUpdate($quoted)", null)
+                                }
                             }
                             updater?.checkNow(report) ?: report("unavailable")
                         }
@@ -167,14 +172,18 @@ class MainActivity : ComponentActivity() {
                 if (updater?.blocking == true) { finish(); return }      // обновление обязательное
                 if (updater?.back() == true) return                       // «Назад» у окна с «Позже» — позже
                 // сначала страница: открытое окно или меню закрываются «Назад», как в обычном приложении
+                if (!::web.isInitialized || isFinishing || isDestroyed) { finish(); return }
                 web.evaluateJavascript("window.platformerBack ? window.platformerBack() : false") { handled ->
+                    if (isFinishing || isDestroyed) return@evaluateJavascript
                     if (handled == "true") return@evaluateJavascript
                     if (web.canGoBack()) web.goBack() else finish()
                 }
             }
         })
 
-        if (savedInstanceState != null) web.restoreState(savedInstanceState) else web.loadUrl(startUrl())
+        if (savedInstanceState == null || web.restoreState(savedInstanceState) == null) {
+            web.loadUrl(startUrl())
+        }
         offerSteps()
         offerAlerts()
         // пока приложение на экране — шаги уходят каждую минуту, и кольцо «Шаги» живое;
@@ -369,6 +378,16 @@ class MainActivity : ComponentActivity() {
 
     private fun signOut() {
         store.token = null
+        runCatching {
+            CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
+            WebStorage.getInstance().deleteAllData()
+        }
+        if (::web.isInitialized) {
+            web.clearCache(true)
+            web.clearHistory()
+            web.clearFormData()
+        }
         Steps.cancel(this)
         Alerts.cancel(this)
         Push.unregister()
@@ -381,13 +400,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private inner class PlatformerClient : WebViewClient() {
-        private val home = Uri.parse(BuildConfig.BASE_URL).host
+        private val homeUri = Uri.parse(BuildConfig.BASE_URL)
+        private val allowedExternal = setOf("https", "http", "tg", "mailto")
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val url = request.url
-            if (url.scheme == "https" && url.host == home) return false
-            // Telegram, сайты банков и всё остальное — во внешнем приложении, а не в оболочке
-            runCatching { startActivity(Intent(Intent.ACTION_VIEW, url)) }
+            val sameOrigin = url.scheme == "https" && url.host == homeUri.host && url.port == homeUri.port
+            if (sameOrigin) return false
+            // Не позволяем подфреймам или скрытым редиректам без клика открывать внешние схемы
+            if (!request.isForMainFrame) return true
+            if (request.hasGesture() && url.scheme?.lowercase() in allowedExternal) {
+                // Telegram, сайты банков и всё остальное — во внешнем приложении, а не в оболочке
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, url)) }
+            }
             return true
         }
 

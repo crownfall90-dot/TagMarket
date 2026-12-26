@@ -247,15 +247,28 @@ def save(data: list[dict]) -> None:
     for acc in data:
         row = dict(acc)
         password = row.get("password")
-        if password and not password.startswith("enc:v1:"):
-            row["password"] = "enc:v1:" + cipher.encrypt(password.encode()).decode()
+        if password:
+            row["password"] = "enc:v1:" + cipher.encrypt(str(password).encode()).decode()
         stored.append(row)
     tmp = f"{PATH}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(stored, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())    # иначе при отключении питания останется пустой файл
-    os.replace(tmp, PATH)
+    os.makedirs(os.path.dirname(os.path.abspath(tmp)), exist_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(stored, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())    # иначе при отключении питания останется пустой файл
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, PATH)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     try:
         os.chmod(PATH, 0o600)
     except OSError:
@@ -515,6 +528,20 @@ def toggle(name: str, owner, kind: str) -> bool:
     return notify[kind]
 
 
+def _parse_login(value) -> int:
+    if isinstance(value, bool):
+        raise ValueError("Некорректный логин MT5")
+    if isinstance(value, int):
+        login = value
+    elif isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        login = int(value.strip())
+    else:
+        raise ValueError("Некорректный логин MT5")
+    if not 0 < login < 2**63:
+        raise ValueError("Некорректный логин MT5")
+    return login
+
+
 @transaction
 def share(logins: list, from_owner, to_owner) -> list[str]:
     """Копирует счета другому пользователю. Возвращает имена, под которыми легли.
@@ -525,15 +552,22 @@ def share(logins: list, from_owner, to_owner) -> list[str]:
     """
     if str(from_owner) == str(to_owner):
         raise ValueError("это твой же аккаунт")
+    if not isinstance(logins, (list, tuple, set)):
+        raise ValueError("Укажите список логинов")
+    parsed_logins = [_parse_login(login) for login in logins]
     data = _read()
     added = []
-    for login in logins:
+    for login_num in parsed_logins:
         src = next((a for a in data
-                    if int(a["login"]) == int(login) and str(a["owner"]) == str(from_owner)), None)
+                    if not a.get("shared_by")
+                    and str(a.get("owner")) == str(from_owner)
+                    and str(a.get("login", "")).isdigit()
+                    and int(a["login"]) == login_num), None)
         if not src:
             continue
-        if any(int(a["login"]) == int(login) and str(a["owner"]) == str(to_owner)
-               and a["server"] == src["server"] for a in data):
+        if any(str(a.get("owner")) == str(to_owner)
+               and str(a.get("login", "")).isdigit()
+               and int(a["login"]) == login_num for a in data):
             continue
         copy = dict(src)
         copy["shared_by"] = str(from_owner)
@@ -542,7 +576,7 @@ def share(logins: list, from_owner, to_owner) -> list[str]:
         copy["shared_at"] = (datetime.now(timezone.utc) + timedelta(hours=3)).date().isoformat()
         copy["owner"] = int(to_owner)
         # у получателя может быть свой счёт с таким же названием
-        taken = {a["name"] for a in data if str(a["owner"]) == str(to_owner)}
+        taken = {a["name"] for a in data if str(a.get("owner")) == str(to_owner)}
         candidate, n = copy["name"], 2
         while candidate in taken:
             candidate, n = f"{copy['name']} ({n})", n + 1

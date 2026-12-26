@@ -13,14 +13,25 @@ object Api {
     /** Событие из колокольчика приложения. */
     class Event(val id: Long, val title: String, val body: String, val read: Boolean)
 
-    val configured: Boolean get() = BuildConfig.BASE_URL.startsWith("https://")
+    val configured: Boolean
+        get() = runCatching {
+            val u = URL(BuildConfig.BASE_URL)
+            u.protocol == "https" && !u.host.isNullOrBlank()
+        }.getOrDefault(false)
 
-    private fun endpoint(path: String): URL = URL(URL(BuildConfig.BASE_URL), "../api$path")
+    private fun endpoint(path: String): URL {
+        val base = if (BuildConfig.BASE_URL.endsWith("/")) BuildConfig.BASE_URL else BuildConfig.BASE_URL + "/"
+        val url = URL(URL(base), "../api$path")
+        require(url.protocol == "https") { "HTTPS required" }
+        return url
+    }
 
     /** Обменять код из бота (/app) на токен устройства. */
     fun pair(code: String, deviceName: String): String {
         val body = JSONObject().put("code", code).put("name", deviceName)
-        return post("/device/pair", body, token = null).getString("token")
+        val token = post("/device/pair", body, token = null).optString("token").trim()
+        require(token.isNotBlank()) { "Пустой токен устройства" }
+        return token
     }
 
     /** Шаги, сон и пульс по дням: [{day, steps, sleep, pulse, hr_avg, hr_max}] → /api/activity/sync. */
@@ -63,6 +74,7 @@ object Api {
             connection.requestMethod = method
             connection.connectTimeout = 15_000
             connection.readTimeout = 20_000
+            connection.instanceFollowRedirects = false
             if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
             if (body != null) {
                 connection.doOutput = true
@@ -71,7 +83,17 @@ object Api {
             }
             val status = connection.responseCode
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-            val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val text = stream?.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    if (out.size() > MAX_RESPONSE_BYTES) throw IOException("Ответ сервера слишком большой")
+                }
+                out.toString(Charsets.UTF_8.name())
+            }.orEmpty()
             val json = runCatching { JSONObject(text) }.getOrElse { JSONObject() }
             if (status !in 200..299) {
                 throw HttpError(status, json.optString("error").ifBlank { "Сервер ответил $status" })
@@ -81,4 +103,6 @@ object Api {
             connection.disconnect()
         }
     }
+
+    private const val MAX_RESPONSE_BYTES = 1024 * 1024
 }

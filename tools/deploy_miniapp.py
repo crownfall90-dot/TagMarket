@@ -110,7 +110,11 @@ def install_fcm_key(source) -> None:
             target = ROOT / "data" / "fcm-service-account.json"
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_suffix(".part")
-            tmp.write_text(json.dumps(data), encoding="utf-8")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.chmod(tmp, 0o600)
             os.replace(tmp, target)
             set_key(str(ROOT / ".env"), "FCM_SERVICE_ACCOUNT", str(target))

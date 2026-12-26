@@ -1655,6 +1655,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.app.router.add_post("/agent/update_notify", webhook_server.agent_update_notify)
         self.app.router.add_get("/agent/machines_status", webhook_server.agent_machines_status)
         self.app.router.add_get("/status", webhook_server.status)
+        self.app.router.add_route("*", "/hook/registration", webhook_server.on_registration)
         self.app.router.add_route("*", "/hook/deposit", webhook_server.on_deposit)
         webhook_server.TOKEN = "agent-test"
         self.client = TestClient(TestServer(self.app))
@@ -4900,6 +4901,81 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         # уже сохранённое старым кодом значение с разметкой никуда не отдаётся
         partner.kv_set(self.db, "partner_link:7", base + '&x="><b>')
         self.assertEqual(miniapp.logic.partner_link(self.db, 7), "")
+
+    async def test_password_prefixed_with_enc_v1_does_not_corrupt_accounts(self):
+        secret = "enc:v1:user-chosen-secret-value"
+        r = await self.call("POST", "/api/accounts", json={"login": 8899, "name": "GUARD", "password": secret})
+        self.assertEqual(r.status, 201, await r.text())
+        loaded = next(a for a in accounts.load(1) if int(a["login"]) == 8899)
+        self.assertEqual(loaded["password"], secret)
+
+    async def test_share_validates_logins_and_blocks_guest_reshare(self):
+        for bad in ([True], [False], [-1], [0], [1.5], "123", 123):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    accounts.share(bad, 1, 2)
+        self.assertEqual(accounts.share([123, "123"], 1, 2), ["SONIC"])
+        self.assertEqual(accounts.share([123], 2, 3), [])
+        self.assertEqual(accounts.load(3), [])
+
+    async def test_registration_webhook_accepts_query_and_json_body(self):
+        with patch.dict(os.environ, {"FOUNDER_ID": "1"}):
+            # первый вызов инициализирует baseline unseen("lead"), второй — боевое событие в JSON POST
+            r0 = await self.client.post("/hook/registration?token=agent-test",
+                                        json={"customer_no": "CU100000", "name": "Seed", "country": "BY"})
+            self.assertEqual(r0.status, 200, await r0.text())
+            r = await self.client.post("/hook/registration?token=agent-test",
+                                       json={"customer_no": "CU998877", "name": "Иван Петров", "country": "BY"})
+            self.assertEqual(r.status, 200, await r.text())
+        self.assertEqual(partner.kv_get(self.db, "client_name:CU998877"), "Иван Петров")
+        rows = self.db.execute("SELECT title FROM notifications WHERE kind='lead'").fetchall()
+        self.assertTrue(any("Новая регистрация" in row[0] for row in rows), rows)
+
+    async def test_user_reminders_target_owner_chat_escape_html_and_commit(self):
+        today = spend.today()
+        in_5_days = (today + timedelta(days=5)).isoformat()
+        proj_today = projects.today()
+        proj_started = (proj_today - timedelta(days=30)).isoformat()
+        proj_end = (proj_today + timedelta(days=3)).isoformat()
+        acc_today = trades.clock().date()
+        acc_started = (acc_today - timedelta(days=30)).isoformat()
+        acc_end = (acc_today + timedelta(days=3)).isoformat()
+
+        spend.save(self.db, 2, {"title": "Sub <script>x</script>", "amount": 15, "currency": "USD",
+                                "kind": "recurring", "period": "month", "category": "subs", "day": in_5_days})
+        projects.save(self.db, 2, {"name": "Proj <b>bold</b>", "currency": "USD", "rate_percent": 5,
+                                   "period": "month", "multi": False,
+                                   "accounts": [{"amount": 500, "income_from": proj_started, "income_to": proj_end}]})
+        accounts.add({"name": "Acc <i>tag</i>", "strategy": "Acc <i>tag</i>", "login": 7744,
+                      "password": "pw", "server": "Demo", "owner": "2",
+                      "term_start": acc_started, "term_end": acc_end})
+        self.db.execute("DELETE FROM webhook_outbox")
+        self.db.commit()
+
+        spend.check_upcoming_reminders(self.db)
+        self.assertFalse(self.db.in_transaction)
+        projects.check_contract_terms(self.db)
+        miniapp.check_account_terms(self.db)
+
+        rows = partner.pending_webhook_deliveries(self.db, limit=10)
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            item = json.loads(row["payload"])
+            self.assertEqual(item.get("chat_id"), "2", item)
+            self.assertNotIn("<script>", item["text"])
+            self.assertNotIn("<b>bold</b>", item["text"])
+            self.assertNotIn("<i>tag</i>", item["text"])
+
+    async def test_custom_report_rejects_out_of_range_dates_and_case_insensitive_machine_disable(self):
+        r1 = await self.call("GET", "/api/overview/report?period=custom&from=0001-01-01&to=2026-10-20")
+        self.assertEqual(r1.status, 400)
+        r2 = await self.call("GET", "/api/accounts/123/report?period=custom&from=0001-01-01&to=2026-10-20")
+        self.assertEqual(r2.status, 400)
+        coordination.set_disabled(self.db, "Laptop", True)
+        self.assertTrue(coordination.is_disabled(self.db, "laptop"))
+        self.assertTrue(coordination.is_disabled(self.db, "LAPTOP"))
+        coordination.set_disabled(self.db, "LAPTOP", False)
+        self.assertFalse(coordination.is_disabled(self.db, "Laptop"))
 
 
 

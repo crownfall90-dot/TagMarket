@@ -39,6 +39,10 @@ class Updater(private val activity: ComponentActivity, @Suppress("UNUSED_PARAMET
     init {
         activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStop(owner: LifecycleOwner) { stoppedAt = System.currentTimeMillis() }
+            override fun onDestroy(owner: LifecycleOwner) {
+                dialog?.dismiss()
+                dialog = null
+            }
         })
         activity.lifecycleScope.launch {
             activity.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -62,7 +66,8 @@ class Updater(private val activity: ComponentActivity, @Suppress("UNUSED_PARAMET
         stoppedAt = 0L
         launched = false
         if (entry) deferred = 0
-        manager.appUpdateInfo.addOnSuccessListener { info ->
+        manager.appUpdateInfo.addOnSuccessListener(activity) { info ->
+            if (activity.isFinishing || activity.isDestroyed) return@addOnSuccessListener
             val resume = info.updateAvailability() == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS
             val fresh = info.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE &&
                 info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)
@@ -76,7 +81,8 @@ class Updater(private val activity: ComponentActivity, @Suppress("UNUSED_PARAMET
     /** Кнопка «Проверить обновления»: спрашиваем Play сразу; есть версия — открываем его окно обновления. */
     fun checkNow(report: (String) -> Unit) {
         manager.appUpdateInfo
-            .addOnSuccessListener { info ->
+            .addOnSuccessListener(activity) { info ->
+                if (activity.isFinishing || activity.isDestroyed) return@addOnSuccessListener
                 val fresh = info.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE &&
                     info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)
                 if (fresh) {
@@ -87,16 +93,18 @@ class Updater(private val activity: ComponentActivity, @Suppress("UNUSED_PARAMET
                     report("latest")
                 }
             }
-            .addOnFailureListener { report("error") }
+            .addOnFailureListener(activity) {
+                if (!activity.isFinishing && !activity.isDestroyed) report("error")
+            }
     }
 
     /** Приложение открыто: вышла новая версия — окно с «Обновить» и «Обновить позже». */
     private fun poll() {
         if (dialog?.isShowing == true) return
-        manager.appUpdateInfo.addOnSuccessListener { info ->
+        manager.appUpdateInfo.addOnSuccessListener(activity) { info ->
             val fresh = info.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE &&
                 info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE) && info.availableVersionCode() != deferred
-            if (!fresh || dialog?.isShowing == true || activity.isFinishing) return@addOnSuccessListener
+            if (!fresh || dialog?.isShowing == true || activity.isFinishing || activity.isDestroyed) return@addOnSuccessListener
             dialog = AlertDialog.Builder(activity)
                 .setTitle(R.string.update_live_title)
                 .setMessage(R.string.update_live_play)

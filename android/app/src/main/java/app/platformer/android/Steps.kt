@@ -48,13 +48,13 @@ object Steps {
         HealthConnectClient.getSdkStatus(context) == HealthConnectClient.SDK_AVAILABLE
 
     /** Что просить: шаги и, если Health Connect это умеет, чтение в фоне. */
-    fun permissions(context: Context): Set<String> {
+    fun permissions(context: Context): Set<String> = runCatching {
         val client = HealthConnectClient.getOrCreate(context)
         val background = client.features.getFeatureStatus(
             HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_IN_BACKGROUND
         ) == HealthConnectFeatures.FEATURE_STATUS_AVAILABLE
-        return if (background) HEALTH + BACKGROUND else HEALTH
-    }
+        if (background) HEALTH + BACKGROUND else HEALTH
+    }.getOrDefault(HEALTH)
 
     suspend fun grantedSet(context: Context): Set<String> =
         if (!available(context)) emptySet()
@@ -94,8 +94,7 @@ object Steps {
         return out
     }
 
-    suspend fun granted(context: Context): Boolean =
-        available(context) && readSteps in HealthConnectClient.getOrCreate(context).permissionController.getGrantedPermissions()
+    suspend fun granted(context: Context): Boolean = readSteps in grantedSet(context)
 
     fun schedule(context: Context) {
         val network = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
@@ -145,10 +144,10 @@ object Steps {
         WorkManager.getInstance(context).cancelUniqueWork(NOW)
     }
 
-    suspend fun lastDays(context: Context, days: Int = DAYS): List<Pair<String, Long>> {
+    suspend fun lastDays(context: Context, days: Int = DAYS): List<Pair<String, Long>> = runCatching {
         val client = HealthConnectClient.getOrCreate(context)
         val today = LocalDate.now()
-        return (days - 1 downTo 0).map { back ->
+        (days - 1 downTo 0).map { back ->
             val day = today.minusDays(back.toLong())
             val result = client.aggregate(
                 AggregateRequest(
@@ -159,26 +158,30 @@ object Steps {
             )
             day.toString() to (result[StepsRecord.COUNT_TOTAL] ?: 0L)
         }.filter { it.second > 0 || it.first == today.toString() }
-    }
+    }.getOrDefault(emptyList())
 }
 
 class StepsWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val token = TokenStore(applicationContext).token ?: return Result.success()
-        if (!Steps.anySource(applicationContext)) return Result.success()
         return try {
+            if (!Steps.anySource(applicationContext)) return Result.success()
             StepRecorder.subscribe(applicationContext)
             val days = Steps.merged(applicationContext, 7)
             val extra = Steps.health(applicationContext, 7)
             if (days.isEmpty() && extra.isEmpty()) return Result.success()
-            Api.sendSteps(token, days, extra)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                Api.sendSteps(token, days, extra)
+            }
             Result.success()
         } catch (e: Api.HttpError) {
             if (e.status == 401) {          // устройство отвязали — больше не стучимся
                 Steps.cancel(applicationContext)
                 Result.success()
+            } else if (e.status in 400..499 && e.status != 408 && e.status != 429) {
+                Result.failure()
             } else Result.retry()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             Result.retry()
         }
     }

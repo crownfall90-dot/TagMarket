@@ -36,14 +36,16 @@ object Push {
     /** После входа: получить FCM-токен телефона и отдать его серверу. */
     fun register(context: Context) {
         if (!configured) return
-        init(context)
+        val appContext = context.applicationContext
+        init(appContext)
         runCatching {
-            FirebaseMessaging.getInstance().token.addOnSuccessListener { token -> send(context, token) }
+            FirebaseMessaging.getInstance().token.addOnSuccessListener { token -> send(appContext, token) }
         }
     }
 
     fun send(context: Context, pushToken: String) {
-        val token = TokenStore(context).token ?: return
+        val appContext = context.applicationContext
+        val token = TokenStore(appContext).token ?: return
         thread(name = "push-register") { runCatching { Api.registerPush(token, pushToken) } }
     }
 

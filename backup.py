@@ -25,11 +25,16 @@ def snapshot(source: str, dest_dir: Path = None, day: date = None) -> Path | Non
         return None
     dest_dir = Path(dest_dir or DIR)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(dest_dir, 0o700)
+    except OSError:
+        pass
     stem = Path(source).stem
     target = dest_dir / f"{stem}-{(day or date.today()).isoformat()}.db.gz"
+    src_uri = Path(source).resolve().as_uri() + "?mode=ro"
     with tempfile.TemporaryDirectory(dir=dest_dir) as tmp:
         raw = Path(tmp) / f"{stem}.db"
-        src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+        src = sqlite3.connect(src_uri, uri=True, timeout=10)
         try:
             out = sqlite3.connect(raw)
             try:
@@ -38,19 +43,30 @@ def snapshot(source: str, dest_dir: Path = None, day: date = None) -> Path | Non
                 out.close()
         finally:
             src.close()
-        part = target.with_suffix(".part")
-        with open(raw, "rb") as f_in, gzip.open(part, "wb", compresslevel=6) as f_out:
-            shutil.copyfileobj(f_in, f_out)
+        part = Path(tmp) / f"{stem}.part"
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as raw_out:
+            with open(raw, "rb") as f_in, gzip.GzipFile(fileobj=raw_out, mode="wb", compresslevel=6) as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            raw_out.flush()
+            os.fsync(raw_out.fileno())
+        try:
+            os.chmod(part, 0o600)
+        except OSError:
+            pass
         os.replace(part, target)        # недописанный архив не выдаёт себя за готовый
-    os.chmod(target, 0o600)             # внутри личные данные — только владельцу сервера
+    try:
+        os.chmod(target, 0o600)         # внутри личные данные — только владельцу сервера
+    except OSError:
+        pass
     prune(dest_dir, stem)
     return target
 
 
 def prune(dest_dir: Path, stem: str, keep: int = None) -> None:
-    keep = KEEP if keep is None else keep
+    keep = max(1, KEEP if keep is None else keep)
     old = sorted(dest_dir.glob(f"{stem}-*.db.gz"))
-    for path in old[:-keep] if keep > 0 else old:
+    for path in old[:-keep]:
         path.unlink(missing_ok=True)
 
 

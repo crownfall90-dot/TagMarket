@@ -10,19 +10,24 @@ _local = threading.local()
 
 @contextmanager
 def locked(path):
+    key = os.path.normcase(os.path.abspath(path))
     with _mutex:
-        if getattr(_local, "depth", 0):
-            _local.depth += 1
+        depths = getattr(_local, "depths", None)
+        if depths is None:
+            depths = {}
+            _local.depths = depths
+        if depths.get(key, 0):
+            depths[key] += 1
             try:
                 yield
             finally:
-                _local.depth -= 1
+                depths[key] -= 1
             return
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        os.makedirs(os.path.dirname(key), exist_ok=True)
         with open(path + ".lock", "a+b") as handle:
             if os.name == "nt":
                 import msvcrt
-                if handle.tell() == 0:
+                if os.fstat(handle.fileno()).st_size == 0:
                     handle.write(b"0")
                     handle.flush()
                 handle.seek(0)
@@ -30,11 +35,11 @@ def locked(path):
             else:
                 import fcntl
                 fcntl.flock(handle, fcntl.LOCK_EX)
-            _local.depth = 1
+            depths[key] = 1
             try:
                 yield
             finally:
-                _local.depth = 0
+                depths.pop(key, None)
                 if os.name == "nt":
                     handle.seek(0)
                     msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)

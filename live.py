@@ -34,18 +34,21 @@ def bump(db, owners, *sections):
         return
     rev = int(time.time() * 1000)
     sections = [s for s in sections if s in SECTIONS] or ["data"]
+    was_in_tx = getattr(db, "in_transaction", False)
     try:
         for owner in owners:
             for section in sections:
                 db.execute("INSERT INTO live_revisions (owner_id,section,rev) VALUES (?,?,?) "
                            "ON CONFLICT(owner_id,section) DO UPDATE SET rev=MAX(rev+1, excluded.rev)",
                            (owner, section, rev))
-        db.commit()
+        if not was_in_tx:
+            db.commit()
     except Exception:       # таблицы ещё нет (старая база) или она занята — обновится фоновым кругом
-        try:
-            db.rollback()
-        except Exception:
-            pass
+        if not was_in_tx:
+            try:
+                db.rollback()
+            except Exception:
+                pass
 
 
 def state(db, owner, since=0):
