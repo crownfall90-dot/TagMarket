@@ -24,3 +24,4 @@ venv/
 .ruff_cache/
 .pytest_cache/
 node_modules/
+rust/*/target/

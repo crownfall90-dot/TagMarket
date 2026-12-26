@@ -455,38 +455,49 @@ def tag_return_stats(days):
     TAG_MIN_DAYS — прогноз не строится. Нулевые дни не добавляются: в выборке
     только дни, когда счета реально торговали.
     """
+    import analytics
     valid = sorted((d for d in days if d["base"] > 0 and math.isfinite(d["net"])), key=lambda d: d["day"])
     window = valid[-TAG_WINDOW_DAYS:]
     returns = [d["net"] / d["base"] for d in window]
     average = sum(returns) / len(returns) if returns else None
+    geom = analytics.geometric_daily_return(returns)
     sufficient = len(returns) >= TAG_MIN_DAYS and average is not None and average > -1
     return {
         "sufficient": sufficient, "days_used": len(returns), "min_days": TAG_MIN_DAYS,
         "window_days": TAG_WINDOW_DAYS,
         "average_daily_return": average if sufficient else None,
+        "geometric_daily_return": geom if sufficient else None,
         "average_daily_profit": sum(d["net"] for d in window) / len(window) if window else None,
         "from": window[0]["day"] if window else None, "to": window[-1]["day"] if window else None,
     }
 
 
 def tag_forecast(days, start, target):
-    """Множители капитала TagMarket: (1 + средняя дневная доходность) ^ торговые дни."""
+    """Множители капитала TagMarket + вероятностный коридор P10/P50/P90 и риск-метрики."""
+    import analytics
+    valid = sorted((d for d in days if d["base"] > 0 and math.isfinite(d["net"])), key=lambda d: d["day"])
+    window = valid[-TAG_WINDOW_DAYS:]
+    returns = [d["net"] / d["base"] for d in window]
     stats = tag_return_stats(days)
     dates = {"day": start + timedelta(days=1), "week": start + timedelta(days=7),
              "month": _month_after(start), "selected": target}
     counts = {key: weekdays_between(start, when) for key, when in dates.items()}
     multipliers = {}
+    bands = {}
     for key, count in counts.items():
         if stats["sufficient"]:
             try:
                 value = (1 + stats["average_daily_return"]) ** count
             except OverflowError:
                 value = None
+            bands[key] = analytics.monte_carlo_forecast(returns, count, paths=500, block_size=5, seed=42)
         else:
             value = None
+            bands[key] = None
         multipliers[key] = value if value is not None and math.isfinite(value) else None
+    risk = analytics.risk_metrics(returns) if stats["sufficient"] else None
     return {**stats, "until": target.isoformat(), "trading_days": counts, "multipliers": multipliers,
-            "model": "compound_average_daily_return"}
+            "bands": bands, "risk": risk, "model": "compound_average_daily_return"}
 
 
 def text(value, required=False):

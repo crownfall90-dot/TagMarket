@@ -33,6 +33,7 @@ from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarku
 os.environ["TRADES_SOURCE"] = "store"
 import accounts
 import activity
+import analytics
 import banks
 import devices
 import push
@@ -813,9 +814,13 @@ async def report(request):
                  "site_moves": [{**m, "time": m["time"] + "Z"} for m in site]}
     timeline = report_timeline(chart, since, until, account_state, all_rows,
                                retained_history_start(request.app[TRADES_KEY], acc["login"]))
+    daily_returns = [v["pct_capital"] / 100.0 for _, v in sorted(day_totals.items())
+                     if v.get("pct_capital") is not None]
+    trade_nets = [trades.net_of_fee(trades.mine(r["net"])) for r in rows if r["is_closing"]]
+    metrics = analytics.risk_metrics(daily_returns, trade_nets)
     return web.json_response({**extra, "timeline": timeline, "title": title, "summary": summary, "currency": cur,
         "deals": deals, "has_more": offset + 50 < len(filtered), "offset": offset,
-        "insights": insights, "day_totals": day_totals,
+        "insights": insights, "day_totals": day_totals, "metrics": metrics,
         "chart": [{"day": k, "value": v} for k, v in sorted(chart.items())],
         "months": months, "archived": bool(archived),
         "report": plain_report(trades.fmt_report(title, rows, cur, since=since, until=until, returns=returns))})
