@@ -580,6 +580,18 @@ function capitalPanel(rep){const s=rep.capital_series||[];if(s.length<2)return '
 function siteMoves(rep){if(!rep.site_moves?.length)return '';return `<section class="panel site-moves"><div class="panel-head"><h2>На сайте Tag Markets</h2></div>${rep.site_moves.map(m=>`<article class="deal-row move-row in"><div class="deal-symbol"><span class="deal-icon move-in">${icon('up')}</span><div><b>Пополнение кабинета</b><small>${esc(date(m.time,true))} МСК</small></div></div><div class="deal-result"><span class="result-pair positive"><b>${money(m.amount,m.currency,true)}</b></span></div></article>`).join('')}</section>`;}
 function movesView(rep){const cur=rep.currency,fee=rep.commission_count?`<section class="panel fee-card"><div><span class="eyebrow">Комиссия брокера · 30%</span><b>${money(rep.commission_total,cur)}</b></div><small>${countLabel(rep.commission_count,['удержание','удержания','удержаний'])}</small></section>`:'';const list=rep.deals?.length?`<div class="deal-days">${[...groupByDay(rep)].map(([day,rows])=>`<section class="deal-day"><div class="deal-day-head"><div><h3>${esc(dayLabel(day))}</h3></div></div><div class="deal-day-list">${rows.map(r=>moveRow(r,cur)).join('')}</div></section>`).join('')}</div>${pager(rep)}`:empty('За этот период движений нет','');return fee+capitalPanel(rep)+siteMoves(rep)+`<div class="section-head"><h2>Движения средств</h2></div>`+list;}
 function archive(rep){const max=Math.max(1,...rep.months.map(m=>Math.abs(m.net)));return `<section class="panel archive-panel"><div class="archive-head"><div><span class="eyebrow">История</span><h2>Результат по месяцам</h2></div><span class="badge">${rep.months.length} мес.</span></div><div class="archive-bars">${rep.months.map(m=>`<div class="archive-item"><div class="archive-month"><b>${esc(new Intl.DateTimeFormat('ru-RU',{month:'long',year:'numeric',timeZone:'UTC'}).format(new Date(`${m.month}-01T12:00:00Z`)))}</b>${resultPair(m.net,rep.currency,m.pct_capital)}</div><div class="archive-track ${m.net<0?'is-negative':''}"><progress value="${Math.abs(m.net)}" max="${max}" aria-label="Результат ${esc(m.month)}"></progress></div></div>`).join('')}</div>${!rep.months.length?empty('История ещё не накоплена','Месячные итоги появятся после первой синхронизации.'):''}</section>`;}
+function riskStrip(rep){
+ const m=rep?.metrics;if(!m||(!m.days_count&&!m.trades_count))return '';
+ const items=[];
+ if(m.twr_pct!=null)items.push(['TWR',percent(m.twr_pct),signedClass(m.twr_pct)]);
+ if(m.max_drawdown_pct!=null)items.push(['Макс. просадка',`−${number(Math.abs(m.max_drawdown_pct))}%`,m.max_drawdown_pct>0?'negative':'']);
+ if(m.sortino_ratio!=null)items.push(['Sortino',number(m.sortino_ratio),m.sortino_ratio>=1.5?'positive':m.sortino_ratio<0?'negative':'']);
+ if(m.profit_factor!=null)items.push(['Profit Factor',m.profit_factor>=999?'∞':number(m.profit_factor),m.profit_factor>=1.5?'positive':m.profit_factor<1?'negative':'']);
+ if(m.win_rate_pct!=null)items.push(['Win Rate',`${number(m.win_rate_pct)}%`,m.win_rate_pct>=55?'positive':'']);
+ if(m.expectancy!=null)items.push(['Ожидание',money(m.expectancy,rep.currency,true),signedClass(m.expectancy)]);
+ if(!items.length)return '';
+ return `<section class="panel risk-panel"><div class="panel-head"><div><span class="eyebrow">Риск и качество</span><h2>Метрики стратегии</h2></div>${m.calmar_ratio!=null?`<span class="badge">Calmar ${number(m.calmar_ratio)}</span>`:''}</div><div class="risk-grid">${items.map(([label,val,cls])=>`<div class="risk-cell"><small>${esc(label)}</small><b class="${cls}">${esc(val)}</b></div>`).join('')}</div></section>`;
+}
 function accountView(){
  const a=currentAccount();
  if(!a)return empty('Счёт не найден','Возможно, владелец отозвал доступ.');
@@ -605,7 +617,7 @@ function accountView(){
   :(rep.archived?notice('Ранние сделки сохранены итогами по месяцам.'):'')+tradesTable(rep);
  const report=state.reportError?empty('Не удалось открыть историю',state.reportError)
   :rep?.pending?empty('Ожидаем первые данные','Как только терминал прочитает счёт, данные появятся здесь.')
-  :rep?dynamics+switches+history()
+  :rep?dynamics+riskStrip(rep)+switches+history()
   :state.period==='custom'&&!state.from?empty('Выберите даты','Укажите начало и конец периода, чтобы построить отчёт.')
   :`<section class="panel">${skeleton('chart')}</section>`;
  return intro+(a.status==='pending'?notice('Счёт подключён. Ожидаем первые данные из MT5.'):'')+periodBar()+report;
@@ -2235,7 +2247,8 @@ function forecastView(){
   const p=projects.find(x=>x.id===r.project_id),cp=r.checkpoints||{},cur=r.currency,now=forecastCell(r.current,cur,'total'),end=forecastCell(cp.selected,cur,'total'),g=cp.selected?.growth,base=r.current?.total;
   return fcCard({name:p?.name||'Проект',note:p?projectRateLabel(p):'',now,end,growth:forecastCell(cp.selected,cur,'growth'),pct:g!=null&&base>0?percent(g/base*100):'',
    steps:[['День',forecastCell(cp.day,cur,'total')],['Неделя',forecastCell(cp.week,cur,'total')],['Месяц',forecastCell(cp.month,cur,'total')]],accounts:p?forecastBreakdown(p,r):''});}).join('');
- const tagCard=tagOn&&result?fcCard({name:'TagMarket',note:tagNote,now:tagCells[0],end:tagCells.at(-1),growth:tagGrowth,pct:'',steps:[['День',tagCells[1]],['Неделя',tagCells[2]],['Месяц',tagCells[3]]],extra:'fc-tag'}):'';
+ const tagBand=tagOk&&tf?.bands?.selected?(()=>{const b=tf.bands.selected,fmt=m=>{const v=displayAmount(tagCapital*m,'USD');return v==null?money(tagCapital*m,'USD'):money(v,state.displayCurrency);};const r=tf.risk,meta=[r?.sortino_ratio!=null?`Sortino ${number(r.sortino_ratio)}`:'',r?.max_drawdown_pct!=null?`MDD −${number(Math.abs(r.max_drawdown_pct))}%`:'',b.loss_probability!=null?`Риск убытка ${number(Math.round(b.loss_probability*100))}%`:''].filter(Boolean).join(' · ');return `<div class="fc-bands"><span class="eyebrow">Коридор Monte Carlo (Block Bootstrap)</span><div class="fc-bands-grid"><span><small>Пессимист. · P10</small><b>${fmt(b.p10)}</b></span><span><small>Базовый · P50</small><b>${fmt(b.p50)}</b></span><span><small>Оптимист. · P90</small><b>${fmt(b.p90)}</b></span></div>${meta?`<small class="fc-bands-meta">${esc(meta)}</small>`:''}</div>`;})():'';
+ const tagCard=tagOn&&result?fcCard({name:'TagMarket',note:tagNote,now:tagCells[0],end:tagCells.at(-1),growth:tagGrowth,pct:'',steps:[['День',tagCells[1]],['Неделя',tagCells[2]],['Месяц',tagCells[3]]],accounts:tagBand,extra:'fc-tag'}):'';
  const row=(id,name,meta,checked,extra='')=>`<label class="forecast-project-row ${extra}"><input type="checkbox" name="forecast-project" value="${esc(id)}" ${checked?'checked':''}><span><b>${esc(name)}</b><small>${meta}</small></span></label>`;
  const tagMeta=`${tagRate} · Ваши средства ${money(displayAmount(tagCapital,'USD')??tagCapital,displayAmount(tagCapital,'USD')==null?'USD':state.displayCurrency)}`;
  const horizonButtons=[['1d','1 день'],['1w','1 неделя'],['1m','1 месяц'],['3m','3 месяца'],['6m','6 месяцев'],['1y','1 год']].map(([id,label])=>`<button data-action="forecast-horizon" data-value="${id}" class="${f.horizon===id&&f.horizon!=='custom'?'active':''}">${label}</button>`).join('');
