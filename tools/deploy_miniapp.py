@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tarfile
 import time
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from urllib.parse import urljoin
 from dotenv import dotenv_values, set_key
@@ -205,7 +205,8 @@ def main():
             expected = (ROOT / "web" / name).read_bytes()
             for attempt in range(3):
                 try:
-                    with urlopen(url, timeout=10) as response:
+                    req = Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; TagMarketsDeploy/1.0)"})
+                    with urlopen(req, timeout=10) as response:
                         if response.status == 200 and response.read() == expected:
                             break
                 except OSError:
