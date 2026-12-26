@@ -1,0 +1,51 @@
+name: Build Rust Core Wheel
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "rust/platformer_core/**"
+      - ".github/workflows/rust-wheel.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-cp312:
+    name: Build platformer_core (cp312, x86_64-linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path rust/platformer_core/Cargo.toml
+
+      - name: Build Python wheel with maturin
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: rust/platformer_core
+          args: --release --interpreter python3.12 --out dist --compatibility manylinux_2_17
+          manylinux: auto
+
+      - name: Verify wheel & parity with Python fallback
+        run: |
+          python -m pip install rust/platformer_core/dist/platformer_core-*.whl
+          python -c "import analytics; assert analytics.ENGINE.name == 'rust', analytics.ENGINE.name; print('ENGINE:', analytics.ENGINE.name)"
+          python tests/test_analytics.py
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: platformer_core-cp312-linux_x86_64
+          path: rust/platformer_core/dist/*.whl
+          retention-days: 30
