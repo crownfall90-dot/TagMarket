@@ -305,6 +305,8 @@ class AgentSelfUpdateTests(unittest.TestCase):
              patch.object(agent, "_local_commit", return_value="old"), \
              patch.object(agent, "_write_marker"), \
              patch.object(agent, "_write_pending", side_effect=marks.append), \
+             patch.object(agent, "release_terminal"), \
+             patch.object(agent, "notify_update"), \
              patch.object(agent, "_quiet_popen", side_effect=OSError("stop")):
             agent._self_update_and_restart(None, "canary1")
         return calls, marks
@@ -344,6 +346,7 @@ class AgentSelfUpdateTests(unittest.TestCase):
              patch.object(agent, "_run_git"), \
              patch.object(agent, "_write_marker", side_effect=written.__setitem__), \
              patch.object(agent, "_quiet_popen"), \
+             patch.object(agent, "release_terminal"), \
              patch.object(agent, "_report_rollback"):
             with self.assertRaises(SystemExit):
                 agent._check_and_rollback_bad_update(type("L", (), {"close": lambda s: None})())
