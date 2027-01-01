@@ -769,16 +769,23 @@ def _confirm_update_ok() -> None:
         _write_marker(PENDING_COMMIT_FILE, "")
 
 
-def _canary_age(commit: str) -> float | None:
-    """Сколько секунд назад standby впервые отчитался об этом коммите (по данным сервера)."""
+def _update_status(commit: str) -> tuple[float | None, bool | None]:
+    """Статус коммита на сервере: (секунд канарейки, жива ли включённая standby)."""
     try:
         r = http.get(f"{SERVER}/agent/update_status", params={"commit": commit},
                      headers={"X-Token": TOKEN}, timeout=15)
         r.raise_for_status()
-        return r.json().get("canary_age_seconds")
+        data = r.json()
+        return data.get("canary_age_seconds"), data.get("standby_alive")
     except Exception as e:
         log.warning("не проверил статус канарейки: %s", e)
-        return None
+        return None, None
+
+
+def _canary_age(commit: str) -> float | None:
+    """Сколько секунд назад standby впервые отчитался об этом коммите (по данным сервера)."""
+    age, _ = _update_status(commit)
+    return age
 
 
 def report_canary(commit: str) -> None:
@@ -875,7 +882,12 @@ def check_for_update(lock: socket.socket, holding_terminal: bool = False) -> Non
         _self_update_and_restart(lock, remote)
         return
 
-    age = _canary_age(remote)
+    age, standby_alive = _update_status(remote)
+    if standby_alive is False:
+        log.info("активного резерва нет — обновляю %s -> %s без ожидания канарейки",
+                 local[:8], remote[:8])
+        _self_update_and_restart(lock, remote)
+        return
     if age is None or age < CANARY_DELAY:
         log.info("коммит %s ещё не обкатан (%s из %d с) — жду",
                  remote[:8], f"{age:.0f}" if age is not None else "не запускался",
@@ -902,7 +914,10 @@ def _self_update_and_restart(lock: socket.socket, target_commit: str) -> None:
     порт в промежутке займёт что-то ещё (см. RESPAWN_WAIT).
     """
     try:
-        dirty = _run_git("status", "--porcelain")
+        # Проверяем только отслеживаемые файлы: git reset --hard не трогает
+        # неотслеживаемые (??) папки вроде .agents/ и skills-lock.json, поэтому
+        # они не должны вечно блокировать автообновление.
+        dirty = _run_git("status", "--porcelain", "--untracked-files=no")
         if dirty:
             # кто-то вручную правил файлы на этой машине без коммита —
             # reset --hard стёр бы это молча и без возможности вернуть.
@@ -1314,6 +1329,11 @@ def main():
                     standing_by = None
                 if AUTO_UPDATE and not update_confirmed and _confirm_disabled_pending():
                     update_confirmed = True
+                # Даже выключенная машина должна держать актуальный код, чтобы не
+                # застревать на старой версии и быть готовой к включению резерва.
+                if AUTO_UPDATE and (last_update_check is None or time.monotonic() - last_update_check > UPDATE_CHECK_EVERY):
+                    check_for_update(lock, holding_terminal=False)
+                    last_update_check = time.monotonic()
             discover_adapters = not paused
             took_over = False
             _touch_beat()

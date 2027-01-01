@@ -115,7 +115,9 @@ class LeaseTests(unittest.TestCase):
 
             def check_sleep(seconds):
                 self.assertEqual(seconds, agent.DISABLED_CHECK_INTERVAL)
-                for operation in maintenance.values():
+                for name, operation in maintenance.items():
+                    if name == "check_for_update":
+                        continue
                     operation.assert_not_called()
 
             sleep.side_effect = check_sleep
@@ -125,6 +127,7 @@ class LeaseTests(unittest.TestCase):
             self.assertTrue(all(call.kwargs == {"discover_adapters": False} for call in claim.call_args_list))
             self.assertEqual(sleep.call_count, 2)
             self.assertEqual(beat.call_count, 3)
+            maintenance["check_for_update"].assert_called_once()
             maintenance["_check_and_rollback_bad_update"].assert_called_once()
 
     def test_disabled_agent_confirms_pending_update_without_git(self):
@@ -336,6 +339,16 @@ class AgentSelfUpdateTests(unittest.TestCase):
              patch.object(agent, "_self_update_and_restart") as restart:
             agent.check_for_update(None)
             restart.assert_called_once()
+
+    def test_primary_updates_without_canary_when_no_standby_is_alive(self):
+        with patch.object(agent, "_remote_commit", return_value="new1"), \
+             patch.object(agent, "_local_commit", return_value="old1"), \
+             patch.object(agent, "_remote_commit_host", return_value="other-host"), \
+             patch.object(agent, "_read_marker", return_value=None), \
+             patch.object(agent, "_update_status", return_value=(None, False)), \
+             patch.object(agent, "_self_update_and_restart") as restart:
+            agent.check_for_update(None)
+            restart.assert_called_once_with(None, "new1")
 
     def test_rollback_remembers_the_bad_commit(self):
         written = {}

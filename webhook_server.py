@@ -695,18 +695,24 @@ def canary_age(db, commit: str) -> float | None:
     if not commit or not COMMIT_RE.fullmatch(commit):
         return None
     best = None
-    for key in partner.kv_keys(db, f"canary:%:{commit}"):
-        host, sep, tail = key[len("canary:"):].rpartition(":")
-        if not sep or tail != commit or not host:
+    firsts = partner.kv_prefix(db, "canary:")
+    commits = partner.kv_prefix(db, "machine_commit:")
+    seens = partner.kv_prefix(db, "canary_latest_seen:")
+    suffix = f":{commit}"
+    for key, raw_first in firsts.items():
+        if not key.endswith(suffix):
             continue
-        if partner.kv_get(db, f"machine_commit:{host}") != commit:
+        host = key[len("canary:"):-len(suffix)]
+        if not host:
+            continue
+        if commits.get(f"machine_commit:{host}") != commit:
             continue        # машина ушла с этого кода: откатилась или обновилась дальше
         try:
-            first = datetime.fromisoformat(partner.kv_get(db, key) or "")
+            first = datetime.fromisoformat(raw_first or "")
         except ValueError:
             continue
         try:
-            last = datetime.fromisoformat(partner.kv_get(db, f"canary_latest_seen:{host}") or "")
+            last = datetime.fromisoformat(seens.get(f"canary_latest_seen:{host}") or "")
         except ValueError:
             last = first
         lived = max(0.0, (max(last, first) - first).total_seconds())
@@ -714,11 +720,36 @@ def canary_age(db, commit: str) -> float | None:
     return best
 
 
+def _standby_alive(db, now: datetime | None = None) -> bool:
+    """Есть ли живая и НЕ выключенная резервная машина для обкатки канарейки."""
+    moment = now or utcnow()
+    seen = partner.kv_prefix(db, "machine_seen:")
+    roles = partner.kv_prefix(db, "machine_role:")
+    for key, raw_seen in seen.items():
+        host = key.split(":", 1)[1]
+        if coordination.is_disabled(db, host):
+            continue
+        role = coordination.effective_role(db, host, roles.get(f"machine_role:{host}") or "")
+        if role != "standby":
+            continue
+        try:
+            age = (moment - datetime.fromisoformat(raw_seen or "")).total_seconds()
+        except ValueError:
+            continue
+        if age < 180:
+            return True
+    return False
+
+
 async def agent_update_status(request):
     """Можно ли обновляться на этот коммит — и сколько кто-то на нём проработал."""
     check_token(request)
-    age = canary_age(request.app[DB_KEY], request.query.get("commit", ""))
-    return web.json_response({"canary_age_seconds": round(age) if age is not None else None})
+    db = request.app[DB_KEY]
+    age = canary_age(db, request.query.get("commit", ""))
+    return web.json_response({
+        "canary_age_seconds": round(age) if age is not None else None,
+        "standby_alive": _standby_alive(db),
+    })
 
 
 def _normalize_machine_role(host: str, role: str, db=None) -> str:
