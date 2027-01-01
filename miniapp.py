@@ -3,7 +3,6 @@
 Handlers do not yield while using the legacy trades calculation context.
 Only signed Telegram initData is accepted; no browser authentication bypass.
 """
-import asyncio
 import hashlib
 import hmac
 import html
@@ -1742,11 +1741,10 @@ async def live_api(request):
         raise web.HTTPTooManyRequests(text="Слишком много одновременных подключений")
     _live_active[uid] = _live_active.get(uid, 0) + 1
     try:
-        latest, changed = live.state(db, uid, max(since, 0))
-        deadline = time.monotonic() + LIVE_WAIT
-        while since >= 0 and latest <= since and time.monotonic() < deadline:
-            await asyncio.sleep(1)
-            latest, changed = live.state(db, uid, since)
+        if since >= 0:
+            latest, changed = await live.wait_for_change(db, uid, since, LIVE_WAIT)
+        else:
+            latest, changed = live.state(db, uid, 0)
         return web.json_response({"rev": max(latest, since, 0), "changed": changed if since >= 0 and latest > since else []})
     finally:
         left = _live_active.get(uid, 1) - 1

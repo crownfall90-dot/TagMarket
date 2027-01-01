@@ -10,10 +10,75 @@ SMS банка), от друга (общая трата), по расписан�
 Номер — миллисекунды времени: растёт сам и одинаков по смыслу во всех
 процессах; раздел (section) подсказывает, что именно изменилось.
 """
+import asyncio
 import time
 
 SECTIONS = ("finance", "banks", "spend", "income", "goals", "plans", "activity", "friends",
             "tagmarket", "notifications", "settings", "data")
+
+# Внутрипроцессное пробуждение ожидающих /api/live запросов: 0 запросов к SQLite в простое
+# и мгновенный ответ вместо 1-секундного поллинга.
+_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+
+
+def _notify_waiters(owners) -> None:
+    for owner in owners:
+        subs = list(_waiters.get(owner, ()))
+        for loop, event in subs:
+            try:
+                if loop.is_closed():
+                    continue
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
+
+
+async def wait(owner, timeout: float) -> bool:
+    """Ждать уведомления об изменении данных owner не дольше timeout секунд."""
+    uid = str(owner)
+    loop = asyncio.get_running_loop()
+    event = asyncio.Event()
+    entry = (loop, event)
+    _waiters.setdefault(uid, set()).add(entry)
+    try:
+        await asyncio.wait_for(event.wait(), timeout=max(0.0, timeout))
+        return True
+    except asyncio.TimeoutError:
+        return False
+    finally:
+        subs = _waiters.get(uid)
+        if subs is not None:
+            subs.discard(entry)
+            if not subs:
+                _waiters.pop(uid, None)
+
+
+async def wait_for_change(db, owner, since: int, timeout: float) -> tuple[int, list[str]]:
+    """Ждать нового rev > since без гонки пропущенного сигнала."""
+    uid = str(owner)
+    latest, changed = state(db, uid, max(since, 0))
+    if since < 0 or latest > since or timeout <= 0:
+        return latest, changed
+    loop = asyncio.get_running_loop()
+    event = asyncio.Event()
+    entry = (loop, event)
+    _waiters.setdefault(uid, set()).add(entry)
+    try:
+        # повторная проверка после регистрации исключает потерю сигнала в окне между state() и add()
+        latest, changed = state(db, uid, since)
+        if latest > since:
+            return latest, changed
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+        return state(db, uid, since)
+    finally:
+        subs = _waiters.get(uid)
+        if subs is not None:
+            subs.discard(entry)
+            if not subs:
+                _waiters.pop(uid, None)
 
 
 def setup(db):
@@ -43,6 +108,7 @@ def bump(db, owners, *sections):
                            (owner, section, rev))
         if not was_in_tx:
             db.commit()
+        _notify_waiters(owners)
     except Exception:       # таблицы ещё нет (старая база) или она занята — обновится фоновым кругом
         if not was_in_tx:
             try:

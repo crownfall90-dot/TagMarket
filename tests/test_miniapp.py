@@ -2837,6 +2837,18 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tagmarket", trade["changed"])
         self.assertEqual(live.section_for("/api/banks/x"), "banks")
 
+    async def test_live_wait_wakes_immediately_and_cleans_up(self):
+        waiter = asyncio.create_task(live.wait("1", 5.0))
+        await asyncio.sleep(0.02)
+        t0 = time.monotonic()
+        live.bump(self.db, "1", "spend")
+        self.assertTrue(await waiter)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertNotIn("1", live._waiters)
+        # Таймаут также освобождает подписчика без утечки памяти
+        self.assertFalse(await live.wait("999", 0.03))
+        self.assertNotIn("999", live._waiters)
+
     def test_backup_snapshot_is_consistent_and_keeps_last_days(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "state.db"
