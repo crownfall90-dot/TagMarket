@@ -107,7 +107,7 @@ class LeaseTests(unittest.TestCase):
                                                      side_effect=("disabled", "unavailable", "granted")))
             sleep = stack.enter_context(patch.object(agent.time, "sleep"))
             beat = stack.enter_context(patch.object(agent, "_touch_beat"))
-            for name in ("only_one_copy", "_run_quietly"):
+            for name in ("only_one_copy", "_run_quietly", "_install_shutdown_handlers", "release_terminal"):
                 stack.enter_context(patch.object(agent, name))
             maintenance = {name: stack.enter_context(patch.object(agent, name)) for name in (
                 "_check_and_rollback_bad_update", "_local_commit", "_remote_commit_host",
@@ -142,8 +142,8 @@ class LeaseTests(unittest.TestCase):
                 stack.enter_context(patch.object(agent, "claim_terminal", side_effect=("disabled", "granted")))
                 stack.enter_context(patch.object(agent.time, "sleep"))
                 stack.enter_context(patch.object(agent, "_touch_beat"))
-                for name in ("only_one_copy", "_run_quietly", "_remote_commit_host",
-                             "sync_env", "check_for_update", "report_canary", "send_heartbeat"):
+                for name in ("only_one_copy", "_run_quietly", "_install_shutdown_handlers", "release_terminal",
+                             "_remote_commit_host", "sync_env", "check_for_update", "report_canary", "send_heartbeat"):
                     stack.enter_context(patch.object(agent, name))
                 run_git = stack.enter_context(patch.object(agent, "_run_git", return_value="new2222"))
                 stack.enter_context(patch.object(agent, "fetch_accounts", side_effect=StopIteration))
@@ -172,8 +172,8 @@ class LeaseTests(unittest.TestCase):
                                                          side_effect=("unavailable", "standby")))
                 stack.enter_context(patch.object(agent.time, "sleep"))
                 stack.enter_context(patch.object(agent, "_touch_beat"))
-                for name in ("only_one_copy", "_run_quietly", "_remote_commit_host",
-                             "sync_env", "check_for_update", "report_canary"):
+                for name in ("only_one_copy", "_run_quietly", "_install_shutdown_handlers", "release_terminal",
+                             "_remote_commit_host", "sync_env", "check_for_update", "report_canary"):
                     stack.enter_context(patch.object(agent, name))
                 run_git = stack.enter_context(patch.object(agent, "_run_git", return_value="new2222"))
                 stack.enter_context(patch.object(agent, "send_heartbeat", side_effect=StopIteration))
