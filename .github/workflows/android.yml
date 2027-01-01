@@ -69,6 +69,28 @@ jobs:
           PLATFORMER_DIRECT_KEY_ALIAS: ${{ secrets.PLATFORMER_DIRECT_KEY_ALIAS }}
           PLATFORMER_DIRECT_KEY_PASSWORD: ${{ secrets.PLATFORMER_DIRECT_KEY_PASSWORD }}
         run: ./gradlew --no-daemon :app:assembleDirectDebug :app:assembleDirectRelease :app:bundlePlayRelease
+      - name: Проверка подписи APK (защита от смены ключа)
+        env:
+          PLATFORMER_KEYSTORE_PASSWORD: ${{ secrets.PLATFORMER_KEYSTORE_PASSWORD }}
+          PLATFORMER_KEY_ALIAS: ${{ secrets.PLATFORMER_KEY_ALIAS }}
+        run: |
+          apk=app/build/outputs/apk/direct/release/app-direct-release.apk
+          if [ ! -f "$apk" ]; then
+            echo "::warning::app-direct-release.apk не собран (подпись не задана)"
+            exit 0
+          fi
+          apksigner=$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n1)
+          apk_sha=$("$apksigner" verify --print-certs "$apk" | awk '/certificate SHA-256 digest:/{print tolower($NF); exit}')
+          echo "APK cert SHA-256: $apk_sha"
+          if [ -n "${PLATFORMER_KEYSTORE:-}" ] && [ -f "$PLATFORMER_KEYSTORE" ]; then
+            exp_sha=$(keytool -list -v -keystore "$PLATFORMER_KEYSTORE" -storepass "$PLATFORMER_KEYSTORE_PASSWORD" -alias "$PLATFORMER_KEY_ALIAS" \
+              | awk '/SHA256:/{gsub(/:/,"",$2); print tolower($2); exit}')
+            echo "Expected upload.jks SHA-256: $exp_sha"
+            if [ -z "$apk_sha" ] || [ -z "$exp_sha" ] || [ "$apk_sha" != "$exp_sha" ]; then
+              echo "::error::APK подписан не тем ключом! Ожидался upload.jks ($exp_sha), получен $apk_sha"
+              exit 1
+            fi
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: platformer-android-${{ github.run_number }}

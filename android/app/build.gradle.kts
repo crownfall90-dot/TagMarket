@@ -100,6 +100,13 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // Все релизы до 1edfa53 (включая 0.3.50) подписывались upload.jks.
+            // Приоритет менять нельзя: иной ключ ломает обновление поверх установленного APK («Установка не выполнена»).
+            if (keystoreFile != null) {
+                signingConfig = signingConfigs.getByName("upload")
+            } else if (directKeyReady) {
+                signingConfig = signingConfigs.getByName("directKey")
+            }
         }
     }
 
@@ -110,18 +117,10 @@ android {
         create("direct") {
             dimension = "store"
             buildConfigField("String", "UPDATE_URL", "\"$platformerUpdates\"")
-            if (directKeyReady) {
-                signingConfig = signingConfigs.getByName("directKey")
-            } else if (keystoreFile != null) {
-                signingConfig = signingConfigs.getByName("upload")
-            }
         }
         create("play") {
             dimension = "store"
             buildConfigField("String", "UPDATE_URL", "\"\"")
-            if (keystoreFile != null) {
-                signingConfig = signingConfigs.getByName("upload")
-            }
         }
     }
 
