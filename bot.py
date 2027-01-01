@@ -772,11 +772,18 @@ def invite_check(db, uid, token: str, allowed: set) -> tuple[str, dict | None]:
 
 def invite_list(db, owner) -> list[tuple[str, dict]]:
     """Действующие ссылки владельца, новые сверху."""
+    owner = str(owner)
     out = []
-    for key in kv_keys(db, "invite:%"):
+    for key, raw in partner.kv_prefix(db, "invite:").items():
         token = key.split(":", 1)[1]
-        inv = invite_get(db, token)
-        if inv and str(inv["owner"]) == str(owner):
+        if not token or "/" in token or len(token) > 64:
+            continue
+        try:
+            inv = json.loads(raw) if raw else None
+        except ValueError:
+            log.warning("битое приглашение в базе: %s", token)
+            continue
+        if inv and not inv.get("revoked") and str(inv["owner"]) == owner:
             out.append((token, inv))
     return sorted(out, key=lambda kv: kv[1].get("created", ""), reverse=True)
 
@@ -952,13 +959,13 @@ def all_guests(db) -> list[tuple[str, str]]:
     список для рассылки основателя, которому можно писать любому активному
     пользователю бота, а не только своим приглашённым.
     """
-    out = []
-    for key in kv_keys(db, "guest:%"):
-        uid = key.split(":", 1)[1]
-        if kv_get(db, key) != "1" or kv_get(db, f"left:{uid}") == "1":
-            continue
-        out.append((uid, kv_get(db, f"guest_name:{uid}") or uid))
-    return out
+    left = {k.split(":", 1)[1] for k, v in partner.kv_prefix(db, "left:").items() if v == "1"}
+    uids = [k.split(":", 1)[1] for k, v in partner.kv_prefix(db, "guest:").items()
+            if v == "1" and k.split(":", 1)[1] not in left]
+    if not uids:
+        return []
+    names = partner.kv_get_many(db, [f"guest_name:{uid}" for uid in uids])
+    return [(uid, names.get(f"guest_name:{uid}") or uid) for uid in uids]
 
 
 def bcast_menu(db) -> tuple[str, InlineKeyboardMarkup]:

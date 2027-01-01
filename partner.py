@@ -244,11 +244,9 @@ def site_moves(db, cabinet: str, since=None, until=None) -> list[dict]:
     """Движения по кабинету на сайте за период, новые сверху."""
     prefix = f"site_move:{cabinet}:"
     out = []
-    for key in kv_keys(db, prefix + "%"):
-        if not key.startswith(prefix):      # «_» в LIKE — любой символ
-            continue
+    for key, raw in kv_prefix(db, prefix).items():
         try:
-            item = json.loads(kv_get(db, key) or "")
+            item = json.loads(raw or "")
             moment = datetime.fromisoformat(item["time"])
         except (ValueError, KeyError, TypeError):
             continue

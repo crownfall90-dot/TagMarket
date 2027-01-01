@@ -13,7 +13,7 @@ const haptics=androidApp?{impactOccurred:()=>buzz('impact'),notificationOccurred
 const state = {data:null, people:null, admin:null, report:null, reportError:'', priceChart:null, notifications:{items:[],unread:0}, view:'overview', login:null, period:'today', kind:'trades', offset:0, from:'', to:'', filters:{tagmarket:{period:'today',from:'',to:''},account:{period:'today',from:'',to:''}}, busy:false, currency:null};
 try{state.displayCurrency=localStorage.getItem('tag-display-currency')||'USD';}catch{state.displayCurrency='USD';}
 let generation = 0, refreshTimer, toastTimer, notificationsStarted = false, lastNotificationId = 0;
-state.projects=null;state.projectsError='';state.profile=null;state.friendProfile=null;state.friendProfileError='';state.friendId='';state.banks=null;state.banksError='';state.spend=null;state.spendError='';state.spendSpan='month';state.income=null;state.incomeError='';state.goals=null;state.friends=null;state.friendsError='';state.peopleError='';state._friendsAt=0;state._peopleAt=0;state._profileAt=0;state.projectId=null;try{state.assetMode=localStorage.getItem('tag-asset-mode')||'tag';}catch{state.assetMode='tag';}state.forecast={horizon:'1m',until:'',bonus:true,selected:null,result:null,tag:null};
+state.projects=null;state.projectsError='';state.profile=null;state.friendProfile=null;state.friendProfileError='';state.friendId='';state.banks=null;state.banksError='';state.spend=null;state.spendError='';state.spendSpan='month';state.income=null;state.incomeError='';state.goals=null;state.friends=null;state.friendsError='';state.peopleError='';state._at={};state.projectId=null;try{state.assetMode=localStorage.getItem('tag-asset-mode')||'tag';}catch{state.assetMode='tag';}state.forecast={horizon:'1m',until:'',bonus:true,selected:null,result:null,tag:null};
 function displayAmount(value,cur){if(cur===state.displayCurrency)return value;const rates=state.data?.fx?.byn_per_unit;if(!rates||!rates[cur]||!rates[state.displayCurrency])return null;return Number(value)*rates[cur]/rates[state.displayCurrency];}
 function money(value, cur='USD', signed=false){if(value==null||!Number.isFinite(Number(value)))return '—';const source=cur||'USD',converted=displayAmount(Number(value),source);if(converted==null)return `${signed&&Number(value)>0?'+':''}${number(value)} ${esc(source)}`;const opts={maximumFractionDigits:2,signDisplay:signed?'exceptZero':'auto'};try{return `${source===state.displayCurrency?'':'≈ '}${new Intl.NumberFormat('ru-RU',{...opts,style:'currency',currency:state.displayCurrency||source}).format(converted)}`;}catch{return `${source===state.displayCurrency?'':'≈ '}${new Intl.NumberFormat('ru-RU',{...opts,minimumFractionDigits:2}).format(converted)} ${esc(state.displayCurrency||source)}`;}}
 function resultPair(value,cur,pct){return `<span class="result-pair ${signedClass(value)}"><b>${money(value,cur,true)}</b>${pct==null?'':`<small title="Доля от текущего вложенного капитала">${percent(pct)}</small>`}</span>`;}
@@ -924,24 +924,25 @@ async function loadReport(){const params=new URLSearchParams({period:state.perio
 async function viewParts(v=state.view,force=false){
  // независимые запросы идут одновременно: раньше отчёт, свечи, проекты и
  // прогноз TagMarket ждали друг друга по очереди, и раздел открывался на их сумму
- const out={},jobs=[],now=Date.now(),ttl=refreshEvery();
- const fresh=at=>!force&&at>0&&now-at<ttl;
+ const out={},jobs=[],now=Date.now(),ttl=refreshEvery(),at=state._at||(state._at={}),stamp={};
+ const fresh=k=>!force&&at[k]>0&&now-at[k]<ttl;
  if(['tagmarket','account'].includes(v))jobs.push((async()=>{try{out.report=await loadReport();out.reportError='';}catch(error){out.report=null;out.reportError=error.message;}})());
  if(v==='tagmarket'){const sonic=state.data.accounts.find(a=>/sonic|sonik/i.test(`${a.strategy||''} ${a.name||''}`));jobs.push((async()=>{out.priceChart=sonic?await api(`/accounts/${sonic.login}/candles?period=${state.period==='custom'?'week':state.period}`).catch(()=>null):null;})());}
- if(['people','tagmarket'].includes(v)&&!(state.people&&fresh(state._peopleAt)))jobs.push((async()=>{try{out.people=await api('/people');out.peopleError='';out._peopleAt=Date.now();}catch(error){out.people=state.people;out.peopleError=error.message;}})());
+ if(['people','tagmarket'].includes(v)&&!(state.people&&fresh('people')))jobs.push((async()=>{try{out.people=await api('/people');out.peopleError='';stamp.people=Date.now();}catch(error){out.people=state.people;out.peopleError=error.message;}})());
  if(['projects','spend','income'].includes(v))jobs.push((async()=>{try{out.spend=preview?{...previewSpend(),span:v==='spend'?state.spendSpan:'month'}:await api('/spend'+(v==='spend'&&state.spendSpan==='year'?'?span=year':''));out.spendError='';}catch(error){out.spend=state.spend;out.spendError=error.message;}})());
- if(v==='projects')jobs.push((async()=>{try{out.goals=preview?previewGoals():await api('/goals');}catch(error){out.goals=state.goals;}})());
- if(['people','spend'].includes(v)&&!(state.friends&&fresh(state._friendsAt)))jobs.push((async()=>{try{out.friends=preview?previewFriends():await api('/friends');out.friendsError='';out._friendsAt=Date.now();}catch(error){out.friends=state.friends;out.friendsError=error.message;}})());
- if(['projects','income'].includes(v))jobs.push((async()=>{try{out.income=preview?previewIncome():await api('/income');out.incomeError='';}catch(error){out.income=state.income;out.incomeError=error.message;}})());
- if(['overview','projects','banks','income'].includes(v))jobs.push((async()=>{try{out.banks=preview?previewBanks():await api('/banks');out.banksError='';}catch(error){out.banks=state.banks;out.banksError=error.message;}})());
+ if(v==='projects'&&!(state.goals&&fresh('goals')))jobs.push((async()=>{try{out.goals=preview?previewGoals():await api('/goals');stamp.goals=Date.now();}catch(error){out.goals=state.goals;}})());
+ if(['people','spend'].includes(v)&&!(state.friends&&fresh('friends')))jobs.push((async()=>{try{out.friends=preview?previewFriends():await api('/friends');out.friendsError='';stamp.friends=Date.now();}catch(error){out.friends=state.friends;out.friendsError=error.message;}})());
+ if(['projects','income'].includes(v)&&!(state.income&&fresh('income')))jobs.push((async()=>{try{out.income=preview?previewIncome():await api('/income');out.incomeError='';stamp.income=Date.now();}catch(error){out.income=state.income;out.incomeError=error.message;}})());
+ if(['overview','projects','banks','income'].includes(v)&&!(state.banks&&fresh('banks')))jobs.push((async()=>{try{out.banks=preview?previewBanks():await api('/banks');out.banksError='';stamp.banks=Date.now();}catch(error){out.banks=state.banks;out.banksError=error.message;}})());
  if(['overview','activity'].includes(v))jobs.push((async()=>{try{out.activity=preview?previewActivity(state.activityDays):await api(`/activity?days=${v==='overview'?7:state.activityDays}`);out.activityError='';}catch(error){out.activity=state.activity;out.activityError=error.message;}})());
  if(['overview','plans'].includes(v))jobs.push((async()=>{try{const [from,to]=monthBounds(state.calMonth);const [lists,events]=await Promise.all([preview?previewLists():api('/lists'),v==='plans'?(preview?previewLists():api(`/events?from=${from}&to=${to}`)):Promise.resolve(state.events)]);out.lists=lists;out.events=events;out.listsError='';}catch(error){out.lists=state.lists;out.listsError=error.message;}})());
  if(v==='projects')jobs.push((async()=>{const tag=await fetchTagForecast();if(!tag.error)out.tagStats=tag;})());
- if(['projects','project','overview','forecast'].includes(v))jobs.push((async()=>{try{out.projects=(await api('/projects')).projects;out.projectsError='';if(v==='forecast'){const [result,tag,contracts]=await Promise.all([fetchForecast(out.projects),fetchTagForecast(),fetchContractForecasts(out.projects)]);out.forecast={...state.forecast,result,tag,contracts,...await fetchForecastStart()};}}catch(error){out.projects=state.projects;out.projectsError=error.message;}})());
- if(['settings','people'].includes(v)&&!(state.profile&&fresh(state._profileAt)))jobs.push((async()=>{try{out.profile=preview?previewProfile():await api('/profile');out._profileAt=Date.now();}catch(error){out.profile=state.profile;}})());
+ if(['projects','project','overview','forecast'].includes(v)&&!(v!=='forecast'&&state.projects&&fresh('projects')))jobs.push((async()=>{try{out.projects=(await api('/projects')).projects;out.projectsError='';stamp.projects=Date.now();if(v==='forecast'){const [result,tag,contracts]=await Promise.all([fetchForecast(out.projects),fetchTagForecast(),fetchContractForecasts(out.projects)]);out.forecast={...state.forecast,result,tag,contracts,...await fetchForecastStart()};}}catch(error){out.projects=state.projects;out.projectsError=error.message;}})());
+ if(['settings','people'].includes(v)&&!(state.profile&&fresh('profile')))jobs.push((async()=>{try{out.profile=preview?previewProfile():await api('/profile');stamp.profile=Date.now();}catch(error){out.profile=state.profile;}})());
  if(v==='friend')jobs.push((async()=>{try{out.friendProfile=preview?previewFriendProfile():await api('/friends/'+encodeURIComponent(state.friendId)+'/profile');out.friendProfileError='';}catch(error){out.friendProfile=null;out.friendProfileError=error.message;}})());
- if(v==='settings'&&state.data.founder)jobs.push((async()=>{out.admin=await api('/admin');})());
+ if(v==='settings'&&state.data.founder)jobs.push((async()=>{try{out.admin=await api('/admin');}catch{out.admin=state.admin;}})());
  await Promise.all(jobs);
+ if(Object.keys(stamp).length)Object.assign(at,stamp);
  return out;
 }
 // Переход в раздел, где уже были, показывает запомненное сразу — без запроса
@@ -1005,7 +1006,7 @@ async function liveLoop(){
  let rev=-1;
  while(true){
   if(document.hidden)await new Promise(resolve=>document.addEventListener('visibilitychange',resolve,{once:true}));
-  try{const r=await api(`/live?rev=${rev}`);if(rev>=0&&r.changed?.length){viewCache.clear();if(r.changed.some(c=>['friends','people','profile','settings'].includes(c))){state._friendsAt=0;state._peopleAt=0;state._profileAt=0;}clearTimeout(liveTimer);liveTimer=setTimeout(()=>refresh(true),250);}rev=r.rev;}
+  try{const r=await api(`/live?rev=${rev}`);if(rev>=0&&r.changed?.length){viewCache.clear();state._at={};clearTimeout(liveTimer);liveTimer=setTimeout(()=>refresh(true),250);}rev=r.rev;}
   catch{await new Promise(resolve=>setTimeout(resolve,5000));}
  }
 }
@@ -1020,7 +1021,7 @@ async function refresh(quiet=false){
   if(gen!==generation)return;
   // явное обновление (кнопка, сохранение, отзыв гостя) — данные могли
   // измениться везде, запомненное в других разделах больше не верно
-  if(!quiet){viewCache.clear();state._friendsAt=parts._friendsAt||0;state._peopleAt=parts._peopleAt||0;state._profileAt=parts._profileAt||0;}
+  if(!quiet){viewCache.clear();state._at={};}
   Object.assign(state,parts);remember();
   state.notifications=notifications;updateNotificationBadge();
   const newest=notifications.items?.[0];

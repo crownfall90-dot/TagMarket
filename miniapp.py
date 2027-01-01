@@ -1274,13 +1274,17 @@ def machine_states(db, now):
     """
     lease = coordination.read(db)
     holder = lease["host"] if lease and lease["expires"] > now else None
-    hosts = set()
-    for pattern in ("machine_seen:%", "machine_role:%", "machine_claim:%",
-                    "canary_latest_seen:%", "machine_sync:%"):
-        hosts.update(k.split(":", 1)[1] for k in partner.kv_keys(db, pattern))
+    kv = {}
+    for prefix in ("machine_seen:", "machine_role:", "machine_claim:",
+                   "canary_latest_seen:", "machine_sync:",
+                   "machine_blocked:", "machine_commit:", "machine_legacy_tasks:"):
+        kv.update(partner.kv_prefix(db, prefix))
+    hosts = {k.split(":", 1)[1] for k in kv
+             if k.startswith(("machine_seen:", "machine_role:", "machine_claim:",
+                              "canary_latest_seen:", "machine_sync:"))}
     out = []
     for host in sorted(hosts):
-        stamps = {n: _seconds_since(partner.kv_get(db, f"{n}:{host}"), now)
+        stamps = {n: _seconds_since(kv.get(f"{n}:{host}"), now)
                   for n in ("machine_seen", "machine_claim", "canary_latest_seen", "machine_sync")}
         contacts = [v for v in stamps.values() if v is not None]
         idle = min(contacts) if contacts else None
@@ -1294,13 +1298,13 @@ def machine_states(db, now):
             state = "waiting"
         else:
             state = "legacy"
-        blocked_at, _, blocked_why = (partner.kv_get(db, f"machine_blocked:{host}") or "").partition("|")
+        blocked_at, _, blocked_why = (kv.get(f"machine_blocked:{host}") or "").partition("|")
         age = _seconds_since(blocked_at, now)
         disabled = coordination.is_disabled(db, host)
         if disabled and host != holder:
             state = "disabled"
         out.append({"host": host, "disabled": disabled,
-                    "role": coordination.effective_role(db, host, partner.kv_get(db, f"machine_role:{host}")),
+                    "role": coordination.effective_role(db, host, kv.get(f"machine_role:{host}")),
                     "state": state, "idle": None if idle is None else round(idle),
                     # причина показывается, пока свежа: проверка обновлений идёт
                     # раз в 15 минут, а после успешного обновления запись стареет сама
@@ -1313,8 +1317,8 @@ def machine_states(db, now):
                                    if blocked_why and age is not None and age < 1800 else None),
                     "synced": stamps["machine_sync"] if stamps["machine_sync"] is None
                               else round(stamps["machine_sync"]),
-                    "commit": (partner.kv_get(db, f"machine_commit:{host}") or "")[:7],
-                    "legacy_tasks": [t for t in (partner.kv_get(db, f"machine_legacy_tasks:{host}") or "").split(",") if t]})
+                    "commit": (kv.get(f"machine_commit:{host}") or "")[:7],
+                    "legacy_tasks": [t for t in (kv.get(f"machine_legacy_tasks:{host}") or "").split(",") if t]})
     return out
 
 
@@ -1345,13 +1349,15 @@ async def admin(request):
     if not logic.is_founder(uid):
         raise web.HTTPForbidden(text="Только для основателя")
     db = request.app[DB_KEY]
+    net_income = partner.kv_prefix(db, "net_income:")
+    net_trades = partner.kv_prefix(db, "net_trades:")
     return web.json_response({"machines": machine_states(db, time.time()),
         "active": partner.kv_get(db, "active_machine"),
         "primary_host": coordination.primary_override(db),
         "users": [{"id": u, "name": n} for u, n in logic.all_guests(db)],
-        "network": [{"day": k.split(":", 1)[1], "income": float(partner.kv_get(db, k) or 0),
-                     "trades": int(partner.kv_get(db, k.replace("net_income:", "net_trades:")) or 0)}
-                    for k in sorted(partner.kv_keys(db, "net_income:%"), reverse=True)[:30]]})
+        "network": [{"day": k.split(":", 1)[1], "income": float(net_income[k] or 0),
+                     "trades": int(net_trades.get(k.replace("net_income:", "net_trades:")) or 0)}
+                    for k in sorted(net_income, reverse=True)[:30]]})
 
 
 async def broadcast(request):
