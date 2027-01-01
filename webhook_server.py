@@ -101,15 +101,34 @@ def _secret_matches(value, expected: str) -> bool:
     return secrets.compare_digest(supplied, expected.encode("utf-8"))
 
 
-def token_matches(value) -> bool:
-    """Совпадает ли присланный токен с WEBHOOK_TOKEN.
+def _parse_agent_tokens() -> dict[str, str]:
+    """Карта host -> токен из AGENT_TOKENS ("lancaster:tok1,laptop:tok2")."""
+    mapping: dict[str, str] = {}
+    for item in os.getenv("AGENT_TOKENS", "").split(","):
+        if ":" not in item:
+            continue
+        host, tok = item.split(":", 1)
+        h, t = host.strip().lower(), tok.strip()
+        if h and t:
+            mapping[h] = t
+    return mapping
 
-    Сравнение за постоянное время: обычное == отвечает тем быстрее, чем раньше
-    расходятся строки, — теоретическая утечка токена по времени ответа.
-    Сравниваем байты, а не str: compare_digest не умеет не-ASCII строки и
-    бросал TypeError (500 вместо 403). Пустая настройка не совпадает ни с
-    чем — иначе отсутствующий токен «совпал» бы с незаданным.
+
+def token_matches(value, *, host: str = "", allow_status: bool = False) -> bool:
+    """Проверка токена для /agent/* и /status (обратно совместимо с WEBHOOK_TOKEN).
+
+    - Если задан ``STATUS_TOKEN`` и ``allow_status=True`` — принимаем его.
+    - Если задан ``AGENT_TOKENS`` и указан ``host`` — проверяем per-machine токен.
+    - Общий ``WEBHOOK_TOKEN`` продолжает работать как fallback.
     """
+    if allow_status:
+        status_tok = os.getenv("STATUS_TOKEN", "").strip()
+        if status_tok and _secret_matches(value, status_tok):
+            return True
+    if host:
+        scoped = _parse_agent_tokens().get(host.strip().lower())
+        if scoped and _secret_matches(value, scoped):
+            return True
     return _secret_matches(value, TOKEN)
 
 
@@ -433,9 +452,9 @@ async def health(request):
 
 
 async def status(request):
-    """Состояние бота и синхронизации — читается по HTTPS, поэтому работает
-    даже когда SSH до сервера не отвечает."""
-    check_token(request)
+    """Состояние бота и синхронизации — читается по HTTPS (STATUS_TOKEN или
+    WEBHOOK_TOKEN), даже когда SSH до сервера не отвечает."""
+    check_token(request, allow_status=True)
     db = request.app[DB_KEY]
     ago = _stamp_age(partner.kv_get(db, "bot_heartbeat"))
     alive = ago is not None and ago < 120       # отметку бот ставит раз в 30 секунд
@@ -461,13 +480,14 @@ async def status(request):
 # Терминал MT5 работает только под Windows, поэтому историю читает агент на
 # домашней машине и присылает сюда. Бот на сервере берёт данные уже из базы.
 
-def check_token(request) -> None:
+def check_token(request, *, allow_status: bool = False) -> None:
     # любой из двух источников, раз совпал — этого достаточно (агент может
     # прислать оба или только один); ошибочный query не должен перекрывать
     # верный header — иначе неверная строка в одном месте отказывала бы
     # запросу, у которого верный токен лежит в другом.
-    if not (token_matches(request.query.get("token"))
-            or token_matches(request.headers.get("X-Token"))):
+    host = (request.headers.get("X-Agent-Host") or "").strip()
+    if not (token_matches(request.query.get("token"), host=host, allow_status=allow_status)
+            or token_matches(request.headers.get("X-Token"), host=host, allow_status=allow_status)):
         log.warning("агент: неверный токен от %s", request.remote)
         raise web.HTTPForbidden(text="bad token")
 

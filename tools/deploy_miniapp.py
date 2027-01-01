@@ -185,6 +185,14 @@ def main():
         run(python, "-c", "from dotenv import load_dotenv; load_dotenv('.env'); import accounts; accounts.migrate_passwords()", cwd=ROOT)
         set_key(str(ROOT / ".env"), "MINI_APP_URL", "https://crownfail.shop/tagmarkets/app/")
         install_fcm_key(sys.argv[2] if len(sys.argv) > 2 else None)
+        # Если служба работает под непривилегированным пользователем tagmarkets,
+        # сохраняем ему владение data/logs и право чтения .env после root-миграций.
+        if subprocess.run(["id", "tagmarkets"], capture_output=True).returncode == 0:
+            subprocess.run(["chown", "-R", "tagmarkets:tagmarkets", str(ROOT / "data"), str(ROOT / "logs")], check=True)
+            subprocess.run(["chown", "root:tagmarkets", str(ROOT / ".env")], check=True)
+            os.chmod(ROOT / ".env", 0o640)
+            subprocess.run(["chown", "root:tagmarkets", str(ROOT)], check=True)
+            os.chmod(ROOT, 0o750)
         old_bot_service()
         run("systemctl", "start", *SERVICES)
         port = int(settings.get("WEBHOOK_PORT") or 8443)

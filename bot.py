@@ -1101,16 +1101,17 @@ def when_joined(db, uid) -> str:
 
 def _guest_money_lines(db, uid, indent: str = "", seen: set = None,
                        exclude_logins: frozenset = frozenset()) -> list[str]:
-    """Свои счета этого гостя (было при входе → капитал+накопленный профит
-    сейчас, как на дашборде) и рекурсивно — то же самое для его собственных
-    гостей, если он тоже кого-то пригласил. seen защищает от цикла, если
-    данные когда-нибудь испортятся.
+    """Собственные счета прямого гостя: без рекурсии в под-гостей (AUTH-03).
+
+    Баланс и прибыль скрыты, пока гость явно не разрешил их показ
+    (kv ``share_balance:{uid} = "1"``) — по умолчанию видно только название.
     """
     seen = seen if seen is not None else set()
     if uid in seen:
         return []
     seen.add(uid)
 
+    show_money = kv_get(db, f"share_balance:{uid}") == "1"
     since_raw = kv_get(db, f"guest_since:{uid}") or ""
     try:
         since_dt = datetime.fromisoformat(since_raw)
@@ -1122,6 +1123,9 @@ def _guest_money_lines(db, uid, indent: str = "", seen: set = None,
         if int(a["login"]) in exclude_logins:
             continue
         label = html.escape(a.get("strategy") or a["name"])
+        if not show_money:
+            lines.append(f"{indent}• {label} — <i>приватный</i>")
+            continue
         if connect(a):
             total = trades.capital() + trades.retained()
             now_s = trades.amount(total, trades.currency())
@@ -1135,11 +1139,6 @@ def _guest_money_lines(db, uid, indent: str = "", seen: set = None,
                 lines.append(f"{indent}• {label} — <b>{now_s}</b>")
         else:
             lines.append(f"{indent}• {label} — <i>нет данных</i>")
-    for sub_uid, sub_name in guests_of(db, uid):
-        sub_lines = _guest_money_lines(db, sub_uid, indent + "    ", seen)
-        if sub_lines:
-            lines.append(f"{indent}👤 <i>{html.escape(sub_name)}</i>")
-            lines.extend(sub_lines)
     return lines
 
 
@@ -1268,11 +1267,12 @@ def guest_view(db, owner, uid, expand_take: bool = False) -> tuple[str, InlineKe
         rows.append([InlineKeyboardButton(text="🗑 Забрать счета",
                                           callback_data=f"cfg:guesttake:{uid}")])
 
-    # его собственные счета — капитал + накопленный профит, и рекурсивно то же
-    # самое у его гостей (если он тоже кого-то пригласил). Кнопок нет: это
-    # чужие деньги, забрать их нельзя, только смотреть картину целиком
+    # личные счета прямого гостя: без рекурсии в под-гостей; суммы и доход —
+    # только при явном согласии гостя (share_balance:{uid} == "1")
+    show_money = kv_get(db, f"share_balance:{uid}") == "1"
     money_lines = _guest_money_lines(db, uid, exclude_logins=frozenset(mine))
-    period = _guest_period_summary(db, uid, exclude_logins=frozenset(mine)) if money_lines else ""
+    period = (_guest_period_summary(db, uid, exclude_logins=frozenset(mine))
+              if money_lines and show_money else "")
 
     out = [f"👤 <b>{html.escape(str(who))}</b>", trades.THIN]
     if since:

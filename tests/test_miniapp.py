@@ -4977,6 +4977,32 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         coordination.set_disabled(self.db, "LAPTOP", False)
         self.assertFalse(coordination.is_disabled(self.db, "Laptop"))
 
+    async def test_guest_private_accounts_hide_balances_and_subguests(self):
+        partner.kv_set(self.db, "guest:2", "1")
+        partner.kv_set(self.db, "guest_by:2", "1")
+        partner.kv_set(self.db, "guest:3", "1")
+        partner.kv_set(self.db, "guest_by:3", "2")
+        accounts.add({**self.acc, "owner": "2", "login": 2201, "name": "PRIV2", "strategy": "PRIV2"})
+        accounts.add({**self.acc, "owner": "3", "login": 3301, "name": "SUB3", "strategy": "SUB3"})
+        store.save_state(self.tdb, 2201, 5000, 5000, "USD", "Demo", 5000)
+        store.save_state(self.tdb, 3301, 9000, 9000, "USD", "Demo", 9000)
+        text, _ = miniapp.logic.guest_view(self.db, 1, "2")
+        self.assertIn("PRIV2", text)
+        self.assertIn("приватный", text)
+        self.assertNotIn("5 000", text)
+        self.assertNotIn("SUB3", text)
+        partner.kv_set(self.db, "share_balance:2", "1")
+        text_opt_in, _ = miniapp.logic.guest_view(self.db, 1, "2")
+        self.assertNotIn("приватный", text_opt_in)
+        self.assertNotIn("SUB3", text_opt_in)
+
+    async def test_scoped_status_and_agent_tokens(self):
+        with patch.dict(os.environ, {"STATUS_TOKEN": "stat-secret", "AGENT_TOKENS": "lancaster:lan-tok"}):
+            self.assertTrue(webhook_server.token_matches("stat-secret", allow_status=True))
+            self.assertFalse(webhook_server.token_matches("stat-secret", allow_status=False))
+            self.assertTrue(webhook_server.token_matches("lan-tok", host="Lancaster"))
+            self.assertFalse(webhook_server.token_matches("lan-tok", host="laptop"))
+
 
 
 class LeanAiogramTests(unittest.IsolatedAsyncioTestCase):

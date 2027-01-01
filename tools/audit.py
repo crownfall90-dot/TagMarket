@@ -136,10 +136,14 @@ for acc in accounts.load():
         check(True, f"{name}: капитал по Invested",
               f"{cap:.2f} — история пополнений неполная")
 
-    # 7. у свёрнутых месяцев сохранена доходность — иначе история потеряна
+    # 7. у свёрнутых месяцев сохранена доходность — иначе история потеряна;
+    # при капитале < $1 процент намеренно скрывается как ненадёжный (см. 20261121-02)
     lost = [m["month"] for m in trades.monthly(limit=1000)
             if not m.get("_live") and m.get("growth") is None]
-    check(not lost, f"{name}: у свёрнутых месяцев есть доходность", f"без неё: {lost}")
+    if lost and cap < 1.0:
+        check(True, f"{name}: процент скрыт (капитал < 1 $)", f"месяцы: {lost}")
+    else:
+        check(not lost, f"{name}: у свёрнутых месяцев есть доходность", f"без неё: {lost}")
 
 print("\n═══ ЭКРАНЫ СХОДЯТСЯ МЕЖДУ СОБОЙ ═══")
 for owner in {a["owner"] for a in accounts.load()}:
