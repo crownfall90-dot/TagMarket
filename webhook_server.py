@@ -249,6 +249,14 @@ OUTBOX_LOCK = web.AppKey("webhook_outbox_lock", asyncio.Lock)
 OUTBOX_TASK = web.AppKey("webhook_outbox_task", asyncio.Task)
 
 
+def _proxy_candidates(app) -> list[str | None]:
+    raw = app.get("proxies")
+    if isinstance(raw, (list, tuple)) and raw:
+        return [p for p in raw if p]
+    single = app.get("proxy")
+    return [single] if single else [None]
+
+
 async def notify(app, text: str, markup: str = None, chat_id: str = None) -> int | None:
     """Шлёт уведомление в Telegram с повторами; возвращает id сообщения.
 
@@ -265,10 +273,14 @@ async def notify(app, text: str, markup: str = None, chat_id: str = None) -> int
     data = {"chat_id": target_chat, "parse_mode": "HTML", "text": text}
     if markup:
         data["reply_markup"] = markup
+    proxies = _proxy_candidates(app)
     for attempt in range(1, NOTIFY_RETRIES + 1):
+        proxy = proxies[(attempt - 1) % len(proxies)]
         try:
-            async with app["tg"].post(url, data=data, proxy=app.get("proxy")) as resp:
+            async with app["tg"].post(url, data=data, proxy=proxy) as resp:
                 if resp.status < 300:
+                    if proxy and app.get("proxy") != proxy:
+                        app["proxy"] = proxy
                     try:
                         return int((await resp.json(content_type=None))["result"]["message_id"])
                     except Exception:
@@ -285,8 +297,8 @@ async def notify(app, text: str, markup: str = None, chat_id: str = None) -> int
                 log.error("не доставил уведомление в Telegram за %d попыток: %s (chat=%s)",
                           NOTIFY_RETRIES, e, target_chat)
                 return None
-            log.warning("не отправил в Telegram (попытка %d/%d): %s",
-                       attempt, NOTIFY_RETRIES, e)
+            log.warning("не отправил в Telegram (попытка %d/%d, proxy=%s): %s",
+                       attempt, NOTIFY_RETRIES, "yes" if proxy else "direct", e)
             await asyncio.sleep(NOTIFY_BACKOFF * attempt)
 
 
@@ -295,16 +307,21 @@ async def edit_notification(app, chat_id, message_id, text: str) -> bool:
     url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/editMessageText"
     data = {"chat_id": chat_id, "message_id": message_id, "parse_mode": "HTML",
             "text": text, "reply_markup": DASHBOARD_MARKUP}
-    try:
-        async with app["tg"].post(url, data=data, proxy=app.get("proxy")) as resp:
-            if resp.status < 300:
-                return True
-            body = await resp.text()
-            if "not modified" in body:
-                return True
-            log.warning("не поправил уведомление %s: %s %s", message_id, resp.status, body[:200])
-    except Exception as e:
-        log.warning("не поправил уведомление %s: %s", message_id, e)
+    for proxy in _proxy_candidates(app):
+        try:
+            async with app["tg"].post(url, data=data, proxy=proxy) as resp:
+                if resp.status < 300:
+                    if proxy and app.get("proxy") != proxy:
+                        app["proxy"] = proxy
+                    return True
+                body = await resp.text()
+                if "not modified" in body:
+                    return True
+                log.warning("не поправил уведомление %s: %s %s", message_id, resp.status, body[:200])
+                return False
+        except Exception as e:
+            log.warning("не поправил уведомление %s (proxy=%s): %s",
+                        message_id, "yes" if proxy else "direct", e)
     return False
 
 
@@ -1056,9 +1073,11 @@ async def main():
     app = web.Application(client_max_size=22 * 1024 * 1024)
     setup_webhook_outbox(app)
     app[DB_KEY] = partner.open_db()
-    # Telegram недоступен с сервера напрямую (Москва) — тот же прокси, что у бота.
-    # Без него вебхуки исправно приходили, а сообщения молча не доставлялись
-    app["proxy"] = os.getenv("TELEGRAM_PROXY", "").split(",")[0].strip() or None
+    # Telegram недоступен с сервера напрямую (Москва) — те же прокси, что у бота.
+    # Храним весь список для fallback при сбое одного IP
+    proxies = [p.strip() for p in os.getenv("TELEGRAM_PROXY", "").split(",") if p.strip()]
+    app["proxies"] = proxies
+    app["proxy"] = proxies[0] if proxies else None
     app["tg"] = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
     app[TRADES_KEY] = store.open_db()
     import miniapp

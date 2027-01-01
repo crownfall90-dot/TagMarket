@@ -62,6 +62,10 @@ for acc in accounts.load():
     st = store.get_state(db, acc["login"])
     gap = ((store.utcnow() - datetime.fromisoformat(st["synced"])).total_seconds()
            if st and st.get("synced") else None)
+    if not acc.get("enabled", True):
+        check(True, f"{acc['name'][:28]} на паузе",
+              f"опрос отключён (последний синк {gap:.0f} сек назад)" if gap is not None else "данных нет")
+        continue
     check(gap is not None and gap < 600, f"{acc['name'][:28]} на связи",
           f"{gap:.0f} сек назад" if gap is not None else "данных нет")
 
@@ -89,10 +93,11 @@ for acc in accounts.load():
           f"{name}: число сделок сходится",
           f"{live_count + trades.archived_before_now()[1]} против {month_count}")
 
-    # 4. капитал положительный и восстанавливается назад во времени
+    # 4. капитал неотрицательный и восстанавливается назад во времени;
+    # пустые/выведенные счета (0.00) не считаются ошибкой расчёта
     cap = trades.capital()
     was = trades.capital_at(month_start, rows)
-    check(cap > 0 and was > 0, f"{name}: капитал восстановим",
+    check(cap >= 0 and was >= 0, f"{name}: капитал восстановим",
           f"1-е число {was:.2f} → сейчас {cap:.2f}")
 
     # 5. доходность за всё время = произведение месяцев
@@ -148,10 +153,11 @@ for owner in {a["owner"] for a in accounts.load()}:
         t = bot.account_totals(acc)
         if t:
             total += t["now"]
-    # числа печатаются с узким неразрывным пробелом между тысячами — убираем его
-    shown = [float(x.replace(" ", "").replace(" ", ""))
-             for x in re.findall(r"💎 ([\d  ]+\.\d{2})", plain)]
-    check(shown and money_close(max(shown), total, 0.05),
+    # числа в дашборде выводятся с whole=True (без копеек) и узким пробелом между тысячами
+    shown = [float(x.replace(" ", "").replace("\xa0", "").replace(" ", ""))
+             for x in re.findall(r"💎 ([\d \xa0 ]+(?:\.\d{1,2})?)", plain)]
+    tol = max(1.0, float(len(mine_accs)))
+    check(bool(shown) and money_close(max(shown), total, tol),
           f"владелец {owner}: капитал в дашборде = сумме счетов",
           f"{max(shown) if shown else 0:.2f} против {total:.2f}")
 
@@ -194,8 +200,11 @@ for key in partner.kv_keys(pdb, "invite:%"):
 for key in partner.kv_keys(pdb, "guest:%"):
     uid = key.split(":", 1)[1]
     if partner.kv_get(pdb, key) == "1":
-        check(bool(partner.kv_get(pdb, f"guest_by:{uid}")),
-              f"гость {uid}: известно, кто пригласил")
+        inviter = partner.kv_get(pdb, f"guest_by:{uid}")
+        if not inviter and not partner.kv_get(pdb, f"guest_since:{uid}"):
+            check(True, f"гость {uid}: ранний гость без guest_by", "наследие до учёта пригласивших")
+        else:
+            check(bool(inviter), f"гость {uid}: известно, кто пригласил")
 
 dupes = {}
 for acc in accounts.load():

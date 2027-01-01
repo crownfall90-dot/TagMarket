@@ -23,4 +23,34 @@ with patch.object(agent, "_run_git", lambda *a, **k: head[0]):
          patch.object(agent, "_self_update_and_restart") as restart:
         agent.check_for_update(lock=None)
     restart.assert_called_once_with(None, "new")
+
+# _pick_route() должен пробовать публичный /health (без 403), а server_alive() — слать X-Token на /status
+seen_calls = []
+
+
+class _FakeResp:
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return {"sync_seconds_ago": 9999}
+
+
+class _FakeSession:
+    def get(self, url, **kwargs):
+        seen_calls.append((url, kwargs.get("headers")))
+        return _FakeResp()
+
+
+router = agent._Net()
+with patch.object(router, "_candidates", return_value=[("direct", _FakeSession())]):
+    assert router._pick_route(False) is not None
+assert seen_calls[-1][0].endswith("/health"), seen_calls
+
+with patch.object(agent, "TOKEN", "tok-123"), \
+     patch.object(agent, "STANDBY_TIMEOUT", 180), \
+     patch.object(agent, "http", _FakeSession()):
+    assert agent.server_alive() is False
+assert seen_calls[-1][0].endswith("/status"), seen_calls
+assert seen_calls[-1][1] == {"X-Token": "tok-123"}, seen_calls
 print("OK")

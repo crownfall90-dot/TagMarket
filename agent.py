@@ -235,11 +235,11 @@ class _Net:
     обычное соединение и системный прокси, на случай если сайт доступен
     только через VPN.
 
-    Путь выбирается пробным GET /status (безопасен для повтора) при первом
-    запросе и после любой сетевой ошибки. Сам упавший запрос повторяем на
-    новом пути только при ConnectionError — тогда он точно не дошёл; после
-    таймаута чтения мог дойти, поэтому его не повторяем, следующий круг
-    пойдёт уже новым путём.
+    Путь выбирается пробным GET /health (публичный, без токена, безопасен для
+    повтора) при первом запросе и после любой сетевой ошибки. Сам упавший
+    запрос повторяем на новом пути только при ConnectionError — тогда он точно
+    не дошёл; после таймаута чтения мог дойти, поэтому его не повторяем,
+    следующий круг пойдёт уже новым путём.
     """
 
     # если сервер недоступен ни одним путём, перебираем их не чаще этого —
@@ -271,7 +271,7 @@ class _Net:
             return None
         for name, session in self._candidates(discover_adapters):
             try:
-                session.get(f"{SERVER}/status", timeout=(5, 8))
+                session.get(f"{SERVER}/health", timeout=(5, 8))
             except requests.exceptions.RequestException:
                 continue
             if self._route is None or self._route[0] != name:
@@ -400,7 +400,8 @@ def server_alive() -> bool:
     подождём следующего круга, а не бросаемся занимать терминал вслепую.
     """
     try:
-        r = http.get(f"{SERVER}/status", timeout=15)
+        headers = {"X-Token": TOKEN} if TOKEN else None
+        r = http.get(f"{SERVER}/status", headers=headers, timeout=15)
         r.raise_for_status()
         data = r.json()
         ago = data.get("sync_seconds_ago")
