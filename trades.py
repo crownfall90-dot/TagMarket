@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import time
+from contextlib import contextmanager
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from math import isclose
 
@@ -278,6 +279,25 @@ class _Account:
 _db = None          # соединение с базой сделок, если работаем без терминала
 _login: int = 0
 _active_account: dict | None = None
+
+
+@contextmanager
+def using(acc: dict):
+    """Временно переключить контекст счёта и гарантированно восстановить прежний.
+
+    Исключает тихое затирание ``_active_account`` / ``_login`` / ``_multiplier``
+    при вложенных вызовах (поиск доноров, расчёт кабинета в partner.py и т.п.).
+    """
+    global _current, _multiplier, _login, _base, _base_at, _active_account
+    saved = (_current, _multiplier, _login, _base, _base_at, _active_account)
+    try:
+        use(acc)
+        yield
+    finally:
+        if HAS_MT5 and saved[5] is not None and saved[2] != _login:
+            use(saved[5])
+        else:
+            _current, _multiplier, _login, _base, _base_at, _active_account = saved
 
 
 def _store_db():
@@ -655,10 +675,10 @@ def _pick_donor_month(acc: dict, peers: list[dict], month_key: str) -> float | N
             ).fetchone()
             if not row or row[3] is None:
                 continue
-            use(peer)
-            current = capital()
-            history = fetch(datetime(2000, 1, 1), clock() + timedelta(days=1), all_history=True)
-            peer_base = capital_at(month_end, history, current)
+            with using(peer):
+                current = capital()
+                history = fetch(datetime(2000, 1, 1), clock() + timedelta(days=1), all_history=True)
+                peer_base = capital_at(month_end, history, current)
             if peer_base >= MIN_RELIABLE_TRADE_CAPITAL and peer_base > best_base:
                 best_base = peer_base
                 best_growth = float(row[3])
@@ -682,13 +702,12 @@ def _pick_donor_day(acc: dict, peers: list[dict], day) -> float | None:
     day_end = day_start + timedelta(days=1)
     best_base = MIN_RELIABLE_TRADE_CAPITAL - 1e-9
     best_pct = None
-    try:
-        for peer in peers:
-            login = int(peer["login"])
-            peer_day = [r for r in store.fetch(db, login, day_start, day_end) if r["is_closing"]]
-            if not peer_day:
-                continue
-            use(peer)
+    for peer in peers:
+        login = int(peer["login"])
+        peer_day = [r for r in store.fetch(db, login, day_start, day_end) if r["is_closing"]]
+        if not peer_day:
+            continue
+        with using(peer):
             current = capital()
             history = fetch(datetime(2000, 1, 1), clock() + timedelta(days=1), all_history=True)
             peer_base = capital_at(peer_day[0]["time"], history, current)
@@ -706,8 +725,6 @@ def _pick_donor_day(acc: dict, peers: list[dict], day) -> float | None:
             if reliable:
                 best_base = peer_base
                 best_pct = gain * 100
-    finally:
-        use(acc)
     return best_pct
 
 

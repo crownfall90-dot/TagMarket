@@ -5066,6 +5066,18 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         expected_total = ((1 + 16.5 / 100) * (1 + expected_day_pct / 100) - 1) * 100
         self.assertAlmostEqual(ret.period(tiny_rows, archived), expected_total, places=6)
 
+    async def test_trades_using_restores_previous_account_on_exception(self):
+        other = {**self.acc, "owner": "2", "login": 4567, "name": "OTHER", "multiplier": 10}
+        trades.use(self.acc)
+        with self.assertRaises(RuntimeError):
+            with trades.using(other):
+                self.assertEqual(trades._login, 4567)
+                self.assertEqual(trades._multiplier, 10.0)
+                raise RuntimeError("boom")
+        self.assertEqual(trades._login, self.acc["login"])
+        self.assertEqual(trades._multiplier, float(self.acc["multiplier"]))
+        self.assertIs(trades._active_account, self.acc)
+
 
 
 class LeanAiogramTests(unittest.IsolatedAsyncioTestCase):

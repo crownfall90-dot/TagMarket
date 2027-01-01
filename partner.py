@@ -163,9 +163,9 @@ def cabinet_state(row, withdrawn: float = 0.0) -> str:
             if int(acc["login"]) in seen:
                 continue
             seen.add(int(acc["login"]))
-            trades.use(acc)
-            cap += trades.capital()
-            kept += trades.retained()
+            with trades.using(acc):
+                cap += trades.capital()
+                kept += trades.retained()
         if not cap:
             return ""
         if withdrawn:
@@ -197,8 +197,8 @@ def cabinet_profit(cabinet: str) -> float:
             if str(acc.get("cabinet") or "").strip() != cabinet or int(acc["login"]) in seen:
                 continue
             seen.add(int(acc["login"]))
-            trades.use(acc)
-            kept += trades.retained()
+            with trades.using(acc):
+                kept += trades.retained()
         return kept
     except Exception:
         return 0.0
@@ -288,14 +288,14 @@ def _wallet_out(cabinet: str, start, until=None) -> float:
             if int(acc["login"]) in seen:
                 continue
             seen.add(int(acc["login"]))
-            trades.use(acc)
-            for r in trades.fetch(start, until or trades.clock() + timedelta(days=1)):
-                # деньги вернулись с кошелька в стратегию: для кошелька это расход
-                if (r["is_balance"] and trades.is_transfer(r)
-                        and not trades.is_profit_side(r)):
-                    own = trades.own_amount(r)
-                    if own > 0:
-                        went_out += own
+            with trades.using(acc):
+                for r in trades.fetch(start, until or trades.clock() + timedelta(days=1)):
+                    # деньги вернулись с кошелька в стратегию: для кошелька это расход
+                    if (r["is_balance"] and trades.is_transfer(r)
+                            and not trades.is_profit_side(r)):
+                        own = trades.own_amount(r)
+                        if own > 0:
+                            went_out += own
     except Exception:
         pass        # счета недоступны — покажем хотя бы приход
     return went_out
@@ -726,16 +726,16 @@ def own_income_notice(db, row: dict) -> dict | None:
     window = timedelta(seconds=TWIN_WINDOW)
     try:
         for acc in accs:
-            trades.use(acc)
-            for r in trades.fetch(when - window, when + window):
-                if round(trades.wallet_transfer(r) * 100) == cents:
-                    gap = abs((r["time"] - when).total_seconds())
-                    if found is None or gap < found[0]:
-                        found = (gap, acc, r)
+            with trades.using(acc):
+                for r in trades.fetch(when - window, when + window):
+                    if round(trades.wallet_transfer(r) * 100) == cents:
+                        gap = abs((r["time"] - when).total_seconds())
+                        if found is None or gap < found[0]:
+                            found = (gap, acc, r)
         if found:
             _, acc, r = found
-            trades.use(acc)         # текст берёт капитал текущего счёта
-            text, title, body = trades.fmt_account_event(acc, r, trades.currency())
+            with trades.using(acc):         # текст берёт капитал текущего счёта
+                text, title, body = trades.fmt_account_event(acc, r, trades.currency())
             if text:
                 return {**notice, "exact": True, "text": text,
                         "feed": (trades.event_kind(r), f"trade:{acc['login']}:{r['ticket']}",
