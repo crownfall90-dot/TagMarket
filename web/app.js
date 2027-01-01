@@ -1016,7 +1016,7 @@ async function refresh(quiet=false){
  state.busy=true;document.body.classList.add('is-loading');const gen=++generation;
  try{
  const data=await api('/bootstrap');if(gen!==generation)return;state.data=data;state.circle=null;lastOkAt=Date.now();setOffline(false);startLive();state.displayCurrency=data.display_currency||state.displayCurrency;$('#display-currency').value=state.displayCurrency;syncCurrencyUi();scheduleRefresh();
-  const [parts,notifications]=await Promise.all([viewParts(state.view,!quiet),api('/notifications').catch(()=>state.notifications)]);
+  const [parts,notifications]=await Promise.all([viewParts(state.view,true),api('/notifications').catch(()=>state.notifications)]);
   if(gen!==generation)return;
   // явное обновление (кнопка, сохранение, отзыв гостя) — данные могли
   // измениться везде, запомненное в других разделах больше не верно
