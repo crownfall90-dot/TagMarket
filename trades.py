@@ -616,6 +616,110 @@ def reference_trade_percentages(acc: dict, deals: list[tuple[dict, float]], cur:
     return {ticket: percent for ticket, (_, percent) in best.items()}
 
 
+def _strategy_key(acc: dict) -> str:
+    return str(acc.get("strategy") or acc.get("name") or "").strip().casefold()
+
+
+def _donor_peers(acc: dict, cur: str) -> tuple[list[dict], list[dict]]:
+    """Неразделённые счета того же сервера и валюты: (той же стратегии, остальные)."""
+    same_strategy, other = [], []
+    target_strat = _strategy_key(acc)
+    sources = [peer for peer in accounts.load() if not peer.get("shared_by")]
+    db = _store_db()
+    for peer in accounts.dedup(sources, by_owner=False):
+        login = int(peer["login"])
+        if login == int(acc["login"]) or peer.get("server") != acc.get("server"):
+            continue
+        state = store.get_state(db, login)
+        if not state or (state["currency"] or "USD") != cur:
+            continue
+        if target_strat and _strategy_key(peer) == target_strat:
+            same_strategy.append(peer)
+        else:
+            other.append(peer)
+    return same_strategy, other
+
+
+def _pick_donor_month(acc: dict, peers: list[dict], month_key: str) -> float | None:
+    db = _store_db()
+    best_base = MIN_RELIABLE_TRADE_CAPITAL - 1e-9
+    best_growth = None
+    year, mon = map(int, month_key.split("-"))
+    month_end = datetime(year, mon, calendar.monthrange(year, mon)[1], 23, 59, 59)
+    try:
+        for peer in peers:
+            login = int(peer["login"])
+            row = db.execute(
+                "SELECT trades, gross, platform, growth FROM months WHERE login=? AND month=?",
+                (login, month_key),
+            ).fetchone()
+            if not row or row[3] is None:
+                continue
+            use(peer)
+            current = capital()
+            history = fetch(datetime(2000, 1, 1), clock() + timedelta(days=1), all_history=True)
+            peer_base = capital_at(month_end, history, current)
+            if peer_base >= MIN_RELIABLE_TRADE_CAPITAL and peer_base > best_base:
+                best_base = peer_base
+                best_growth = float(row[3])
+    finally:
+        use(acc)
+    return best_growth
+
+
+def reference_month_percentage(acc: dict, month_key: str, cur: str) -> float | None:
+    """Процент свёрнутого месяца с самого крупного счёта той же стратегии (fallback: сервера)."""
+    if HAS_MT5 or acc is None:
+        return None
+    same_strategy, other = _donor_peers(acc, cur)
+    val = _pick_donor_month(acc, same_strategy, month_key)
+    return val if val is not None else _pick_donor_month(acc, other, month_key)
+
+
+def _pick_donor_day(acc: dict, peers: list[dict], day) -> float | None:
+    db = _store_db()
+    day_start = datetime(day.year, day.month, day.day)
+    day_end = day_start + timedelta(days=1)
+    best_base = MIN_RELIABLE_TRADE_CAPITAL - 1e-9
+    best_pct = None
+    try:
+        for peer in peers:
+            login = int(peer["login"])
+            peer_day = [r for r in store.fetch(db, login, day_start, day_end) if r["is_closing"]]
+            if not peer_day:
+                continue
+            use(peer)
+            current = capital()
+            history = fetch(datetime(2000, 1, 1), clock() + timedelta(days=1), all_history=True)
+            peer_base = capital_at(peer_day[0]["time"], history, current)
+            if peer_base < MIN_RELIABLE_TRADE_CAPITAL or peer_base <= best_base:
+                continue
+            # без рекурсивного обращения к донорам
+            gain = 0.0
+            reliable = True
+            for r in peer_day:
+                b = capital_at(r["time"], history, current)
+                if b < MIN_RELIABLE_TRADE_CAPITAL:
+                    reliable = False
+                    break
+                gain += net_of_fee(mine(r["net"])) / b
+            if reliable:
+                best_base = peer_base
+                best_pct = gain * 100
+    finally:
+        use(acc)
+    return best_pct
+
+
+def reference_day_percentage(acc: dict, day, cur: str) -> float | None:
+    """Самый точный процент стратегии за день по самому крупному счёту с балансом >= $1."""
+    if HAS_MT5 or acc is None:
+        return None
+    same_strategy, other = _donor_peers(acc, cur)
+    val = _pick_donor_day(acc, same_strategy, day)
+    return val if val is not None else _pick_donor_day(acc, other, day)
+
+
 class TradeReturns:
     """Проценты сделок и периодов одного счёта, рассчитанные из общей выборки."""
 
@@ -625,7 +729,11 @@ class TradeReturns:
         bases = [(row, capital_at(row["time"], self.flows, self.current))
                  for row in rows if row["is_closing"]]
         active = acc if acc is not None else _active_account
-        self.references = reference_trade_percentages(active, bases, cur or currency()) if active else {}
+        self.active = active
+        self.cur = cur or currency()
+        self._month_refs: dict[str, float | None] = {}
+        self._day_refs: dict = {}
+        self.references = reference_trade_percentages(active, bases, self.cur) if active else {}
         self.deals = {
             row.get("ticket"): self.references.get(
                 row.get("ticket"), net_of_fee(mine(row["net"])) / base * 100
@@ -633,17 +741,85 @@ class TradeReturns:
             for row, base in bases
         }
 
+    def month_ref(self, month_key: str) -> float | None:
+        if month_key not in self._month_refs:
+            self._month_refs[month_key] = (
+                reference_month_percentage(self.active, month_key, self.cur) if self.active else None
+            )
+        return self._month_refs[month_key]
+
+    def day_ref(self, day) -> float | None:
+        if day not in self._day_refs:
+            self._day_refs[day] = (
+                reference_day_percentage(self.active, day, self.cur) if self.active else None
+            )
+        return self._day_refs[day]
+
     def period(self, rows, archived=()):
-        archived = tuple(archived)
-        if any(m.get("growth_unavailable") or
-               ((m.get("trades") or m.get("gross") or m.get("platform")) and m.get("growth") is None
-                and self.archive_base(m) < MIN_RELIABLE_TRADE_CAPITAL)
-               for m in archived):
-            return None
-        if any(r["is_closing"] and self.deals.get(r.get("ticket")) is None for r in rows):
-            return None
-        return period_growth(rows, self.flows, archived, self.current,
-                             reference_pcts=self.references)
+        resolved_archived = []
+        for m in archived:
+            needs_ref = (
+                m.get("growth_unavailable")
+                or ((m.get("trades") or m.get("gross") or m.get("platform"))
+                    and m.get("growth") is None
+                    and self.archive_base(m) < MIN_RELIABLE_TRADE_CAPITAL)
+            )
+            if needs_ref:
+                donor_growth = self.month_ref(m["month"])
+                if donor_growth is None:
+                    return None
+                resolved_archived.append({**m, "growth": donor_growth})
+            else:
+                resolved_archived.append(m)
+
+        closed = [r for r in rows if r["is_closing"]]
+        unresolved_days = {r["time"].date() for r in closed if self.deals.get(r.get("ticket")) is None}
+        if not unresolved_days:
+            return period_growth(rows, self.flows, resolved_archived, self.current,
+                                 reference_pcts=self.references)
+
+        # Для дней, где у счёта < $1 не нашлось точного совпадения по сделке,
+        # берём самый точный дневной процент стратегии с крупного счёта.
+        day_pcts = {}
+        for day in unresolved_days:
+            val = self.day_ref(day)
+            if val is None:
+                return None
+            day_pcts[day] = val
+
+        g = 1.0
+        for m in resolved_archived:
+            if m.get("growth") is not None:
+                g *= 1 + m["growth"] / 100
+                continue
+            year, mon = map(int, m["month"].split("-"))
+            base = capital_at(datetime(year, mon, calendar.monthrange(year, mon)[1], 23, 59, 59),
+                              self.flows, self.current)
+            if base > 0:
+                g *= 1 + net_of_fee(mine((m.get("gross") or 0) + (m.get("platform") or 0))) / base
+
+        by_month: dict = {}
+        seen_days: set = set()
+        for r in closed:
+            day = r["time"].date()
+            key = (day.year, day.month)
+            if day in day_pcts:
+                if day not in seen_days:
+                    seen_days.add(day)
+                    by_month[key] = by_month.get(key, 0.0) + day_pcts[day] / 100
+                continue
+            ticket = r.get("ticket")
+            if ticket in self.references:
+                gain = self.references[ticket] / 100
+            else:
+                base = capital_at(r["time"], self.flows, self.current)
+                if base <= 0:
+                    continue
+                gain = net_of_fee(mine(r["net"])) / base
+            by_month[key] = by_month.get(key, 0.0) + gain
+        for part in by_month.values():
+            g *= 1 + part
+        return (g - 1) * 100
 
     def archive_base(self, month):
         year, mon = map(int, month["month"].split("-"))

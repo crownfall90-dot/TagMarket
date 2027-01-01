@@ -3738,7 +3738,14 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(totals["month_pct"], expected_month)
         self.assertAlmostEqual(bot.month_growth(123, trades.since_ticket(0)), expected)
 
+        # Сделка на счёте < $1 без точного совпадения по времени берёт самый точный дневной процент донора (1.4%).
         store.save_deals(self.tdb, 123, [close(4, lastweek + timedelta(hours=1), 0.07)])
+        response = await self.call("GET", "/api/accounts/123/report?period=lastweek")
+        self.assertAlmostEqual((await response.json())["summary"]["pct_capital"], 1.4)
+        self.assertAlmostEqual(bot.account_totals(accounts.load(1)[0])["roi"], expected, places=3)
+        # Если же на этот день вообще нет донора — процент честно скрыт (None).
+        unbacked_day = lastweek + timedelta(days=1)
+        store.save_deals(self.tdb, 123, [close(5, unbacked_day, 0.07)])
         response = await self.call("GET", "/api/accounts/123/report?period=lastweek")
         self.assertIsNone((await response.json())["summary"]["pct_capital"])
         self.assertIsNone(bot.account_totals(accounts.load(1)[0])["roi"])
@@ -5002,6 +5009,49 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(webhook_server.token_matches("stat-secret", allow_status=False))
             self.assertTrue(webhook_server.token_matches("lan-tok", host="Lancaster"))
             self.assertFalse(webhook_server.token_matches("lan-tok", host="laptop"))
+
+    async def test_tiny_account_falls_back_to_donor_day_and_month_percentage(self):
+        # Крупный счёт стратегии SONIC ($1000) и крошечный счёт ($0.10), у которого
+        # сделка закрылась на 30 секунд позже (не совпала по ±2с окну), а свёрнутый месяц 2026-11 имеет growth=None.
+        big = {**self.acc, "owner": "1", "login": 9001, "name": "SONIC", "strategy": "SONIC", "server": "Demo", "cabinet": "CU-BIG"}
+        tiny = {**self.acc, "owner": "2", "login": 9002, "name": "Sonic", "strategy": "Sonic", "server": "Demo", "cabinet": "CU-TINY"}
+        accounts.add(big)
+        accounts.add(tiny)
+        store.save_state(self.tdb, 9001, 24000, 24000, "USD", "Demo", 1000)
+        store.save_state(self.tdb, 9002, 2.4, 2.4, "USD", "Demo", 0.1)
+        when = datetime(2026, 12, 20, 10, 0, 0)
+        self.tdb.execute(
+            "INSERT INTO deals(login,ticket,time,symbol,side,volume,price,profit,swap,commission,net,"
+            "is_balance,is_closing,is_opening,comment) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (9001, 1, when.isoformat(), "XAUUSD.f", "BUY", 0.1, 2600.0, 10.0, 0, 0, 10.0, 0, 1, 0, ""),
+        )
+        self.tdb.execute(
+            "INSERT INTO deals(login,ticket,time,symbol,side,volume,price,profit,swap,commission,net,"
+            "is_balance,is_closing,is_opening,comment) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (9002, 2, (when + timedelta(seconds=30)).isoformat(), "XAUUSD.f", "BUY", 0.01, 2650.0, 0.001, 0, 0, 0.001, 0, 1, 0, ""),
+        )
+        self.tdb.execute(
+            "INSERT OR REPLACE INTO months(login,month,trades,wins,gross,platform,growth) VALUES (?,?,?,?,?,?,?)",
+            (9001, "2026-11", 10, 10, 160.0, 0.0, 16.5),
+        )
+        self.tdb.execute(
+            "INSERT OR REPLACE INTO months(login,month,trades,wins,gross,platform,growth) VALUES (?,?,?,?,?,?,?)",
+            (9002, "2026-11", 10, 10, 0.01, 0.0, None),
+        )
+        self.tdb.commit()
+
+        trades.use(big)
+        big_rows = trades.fetch(datetime(2026, 12, 1), datetime(2026, 12, 31))
+        big_all = trades.fetch(datetime(2000, 1, 1), datetime(2026, 12, 31))
+        expected_day_pct = trades.TradeReturns(big_all, current=trades.capital(), acc=big, cur="USD").period(big_rows)
+        trades.use(tiny)
+        tiny_rows = trades.fetch(datetime(2026, 12, 1), datetime(2026, 12, 31))
+        tiny_all = trades.fetch(datetime(2000, 1, 1), datetime(2026, 12, 31))
+        ret = trades.TradeReturns(tiny_all, current=trades.capital(), acc=tiny, cur="USD")
+        self.assertAlmostEqual(ret.period(tiny_rows), expected_day_pct, places=6)
+        archived = [m for m in trades.monthly(100) if not m.get("_live") and m["month"] == "2026-11"]
+        expected_total = ((1 + 16.5 / 100) * (1 + expected_day_pct / 100) - 1) * 100
+        self.assertAlmostEqual(ret.period(tiny_rows, archived), expected_total, places=6)
 
 
 
