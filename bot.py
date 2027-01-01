@@ -15,7 +15,7 @@ import re
 import secrets
 import sys
 from datetime import date, datetime, time, timedelta, timezone
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import aiohttp
 import lean  # noqa: F401  — до aiogram: схемы типов строятся лениво (−100 МБ)
@@ -32,6 +32,7 @@ from aiogram.types import (CallbackQuery, CopyTextButton, InlineKeyboardButton,
 from dotenv import load_dotenv
 
 import accounts
+import domain
 import ibportal
 import partner
 import trades
@@ -52,48 +53,12 @@ if sys.stdout is not None:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                     handlers=_handlers)
 
-def utcnow() -> datetime:
-    """UTC без зоны. datetime.utcnow() объявлен устаревшим, а в базе лежат
-    наивные значения — с ними и сравниваем, поэтому зону сразу отбрасываем.
-    """
-    return datetime.now(timezone.utc).replace(tzinfo=None)
-
-
-def _registration_url(value: str, need_query: bool = False) -> bool:
-    """Ссылка регистрации IB Portal — и ничего кроме неё.
-
-    Кроме адреса проверяем сами символы: ссылка уходит гостям в Mini App
-    (onboarding.registration_url) и в кнопку Telegram. Кавычки, угловые
-    скобки, пробелы и управляющие символы в query раньше проходили, и от
-    вставки разметки защищало только экранирование на стороне интерфейса.
-    """
-    if not value or len(value) > 1024 or not value.isascii() or not value.isprintable():
-        return False
-    if any(c in value for c in ' "<>\\`{}|^'):
-        return False
-    parts = urlsplit(value)
-    return (parts.scheme == "https" and parts.netloc == "exfusion.ibportal.io"
-            and parts.path == "/auth/register" and (bool(parts.query) or not need_query))
-
-
-def partner_registration_url() -> str:
-    """Owner-provided IB Portal referral; never substitute a broker's generic signup URL."""
-    value = os.getenv("PARTNER_REGISTRATION_URL", "").strip()
-    return value if _registration_url(value) else ""
-
-
-def partner_link(db, uid) -> str:
-    value = (kv_get(db, f"partner_link:{uid}") or "").strip()
-    return value if _registration_url(value) else ""
-
-
-def valid_partner_link(value: str) -> bool:
-    return _registration_url((value or "").strip(), need_query=True)
-
-
-def onboarding_status(db, uid) -> dict:
-    return {step: kv_get(db, f"onboard:{uid}:{step}") == "1"
-            for step in ("registered", "verified", "broker_account")}
+utcnow = domain.utcnow
+_registration_url = domain._registration_url
+partner_registration_url = domain.partner_registration_url
+partner_link = domain.partner_link
+valid_partner_link = domain.valid_partner_link
+onboarding_status = domain.onboarding_status
 
 log = logging.getLogger("tagbot")
 
@@ -102,7 +67,7 @@ MT5_POLL_SECONDS = int(os.getenv("MT5_POLL_SECONDS", 5))
 # сколько неудачных кругов подряд терпим, прежде чем сказать о потере связи
 MT5_ALERT_AFTER = int(os.getenv("MT5_ALERT_AFTER", 40))
 # агент синхронизирует раз в 15 сек; молчит дольше 5 минут — терминал/ПК недоступен
-TERMINAL_STALE = int(os.getenv("TERMINAL_STALE", 300))
+TERMINAL_STALE = domain.TERMINAL_STALE
 # то же самое, но для отслеживания «сколько агентских машин живо» — короче,
 # чем TERMINAL_STALE: это не тревога о простое торговли (тем занят failover
 # внутри agent.py), а просто информационная сводка на смену состояния.
@@ -231,38 +196,8 @@ PERIODS = [("yesterday", "Вчера"), ("week", "Эта неделя"),
 PERIODS_FULL = [("today", "Сегодня")] + PERIODS
 
 
-def day_bounds(d: date) -> tuple[datetime, datetime]:
-    return datetime.combine(d, time.min), datetime.combine(d, time.max)
-
-
-def period(name: str) -> tuple[str, datetime, datetime, str]:
-    """(заголовок, с, по, подзаголовок)"""
-    today = trades.clock().date()
-    if name == "yesterday":
-        d = today - timedelta(days=1)
-        return "Вчера", *day_bounds(d), trades.with_weekday(d)
-    if name == "week":
-        a = today - timedelta(days=today.weekday())      # понедельник текущей недели
-        return "Эта неделя", datetime.combine(a, time.min), datetime.combine(today, time.max), \
-               f"{a:%d.%m} — {today:%d.%m.%Y}"
-    if name == "lastweek":
-        a = today - timedelta(days=today.weekday() + 7)  # понедельник прошлой недели
-        b = a + timedelta(days=6)                        # полный календарный интервал
-        return "Прошлая неделя", datetime.combine(a, time.min), datetime.combine(b, time.max), \
-               f"{a:%d.%m} — {b:%d.%m.%Y}"
-    if name == "month":
-        a = today.replace(day=1)
-        return "Этот месяц", datetime.combine(a, time.min), datetime.combine(today, time.max), \
-               f"{a:%d.%m} — {today:%d.%m.%Y}"
-    if name == "lastmonth":
-        b = today.replace(day=1) - timedelta(days=1)
-        a = b.replace(day=1)
-        return "Прошлый месяц", datetime.combine(a, time.min), datetime.combine(b, time.max), \
-               f"{a:%d.%m} — {b:%d.%m.%Y}"
-    if name == "all":
-        return "За всё время", datetime(2000, 1, 1), datetime.combine(today, time.max), \
-               "вся история счёта"
-    return "Сегодня", *day_bounds(today), trades.with_weekday(today)
+day_bounds = domain.day_bounds
+period = domain.period
 
 
 ALL = "*"      # псевдо-счёт «все вместе»
@@ -612,17 +547,7 @@ def group_bell(accs: list[dict]) -> str:
     return "🔕" if quiet == len(accs) else "🔔🔕"
 
 
-def update_alerts_on(db) -> bool:
-    """Слать ли основателю сообщения о статусе агентских машин: обновление
-    кода, включение/выключение/переключение опроса терминала. Одна
-    настройка на всё — раньше это были две разные ручки (одна для
-    machines_watchdog, всегда включённая без возможности выключить, и
-    отдельная update_alerts только для факта обновления кода); слились в
-    одну, потому что это об одном и том же — «что происходит с агентом» —
-    и только основателю. Остальным пользователям бота это не показывается
-    и не касается: они не управляют агентскими машинами.
-    """
-    return kv_get(db, "update_alerts") != "0"
+update_alerts_on = domain.update_alerts_on
 
 
 def settings_menu(owner, db=None) -> tuple[str, InlineKeyboardMarkup]:
@@ -1949,7 +1874,7 @@ async def poll_mt5(bot: Bot, db) -> int:
 # ── добавление счёта прямо из чата ────────────────────────────────────────
 
 DEFAULT_SERVER = os.getenv("DEFAULT_SERVER", "TMFinancials-Server")
-DEFAULT_MULTIPLIER = float(os.getenv("AMPLIFY_MULTIPLIER", 24))
+DEFAULT_MULTIPLIER = domain.DEFAULT_MULTIPLIER
 NAME_LIMIT = 48         # название стратегии — как в Mini App (bounded_text(..., 48))
 
 

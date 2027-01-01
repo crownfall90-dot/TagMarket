@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import os
 import re
+import sqlite3
 from cryptography.fernet import Fernet, InvalidToken
 from account_lock import transaction
 
@@ -50,19 +51,107 @@ NOTIFY_KINDS = {"trades": "Сделки", "deposits": "Пополнения", "w
 DEFAULT_NOTIFY = {k: True for k in NOTIFY_KINDS}
 
 
-def _read() -> list[dict]:
-    if not os.path.exists(PATH):
-        return []
-    with open(PATH, encoding="utf-8") as f:
-        data = json.load(f)
-    for acc in data:
+def _use_sqlite() -> bool:
+    return os.getenv("ACCOUNTS_STORAGE", "json").strip().lower() == "sqlite"
+
+
+def _sqlite_path() -> str:
+    return os.getenv("ACCOUNTS_DB") or os.getenv("STATE_DB") or os.path.join("data", "state.db")
+
+
+def _open_accounts_db(db_path: str | None = None) -> sqlite3.Connection:
+    target = db_path or _sqlite_path()
+    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+    db = sqlite3.connect(target, timeout=10)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=10000")
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS accounts_store (
+            pos INTEGER PRIMARY KEY,
+            owner TEXT,
+            login INTEGER,
+            payload TEXT NOT NULL
+        )"""
+    )
+    db.execute("CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts_store(owner)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_accounts_login ON accounts_store(login)")
+    db.commit()
+    return db
+
+
+def _decrypt_records(raw_list: list[dict]) -> list[dict]:
+    for acc in raw_list:
         password = acc.get("password")
         if isinstance(password, str) and password.startswith("enc:v1:"):
             try:
                 acc["password"] = _cipher(create=False).decrypt(password[7:].encode()).decode()
             except (InvalidToken, UnicodeError, ValueError) as exc:
                 raise ValueError("Не удалось расшифровать пароль MT5: проверьте ключ accounts.json.key") from exc
-    return data
+    return raw_list
+
+
+def _encrypt_records(data: list[dict]) -> list[dict]:
+    cipher = _cipher() if any(a.get("password") for a in data) else None
+    stored = []
+    for acc in data:
+        row = dict(acc)
+        password = row.get("password")
+        if password:
+            row["password"] = "enc:v1:" + cipher.encrypt(str(password).encode()).decode()
+        stored.append(row)
+    return stored
+
+
+def _read_sqlite(db_path: str | None = None) -> list[dict]:
+    target = db_path or _sqlite_path()
+    if not os.path.exists(target):
+        return []
+    db = _open_accounts_db(target)
+    try:
+        rows = db.execute("SELECT payload FROM accounts_store ORDER BY pos").fetchall()
+    finally:
+        db.close()
+    return _decrypt_records([json.loads(r[0]) for r in rows])
+
+
+def _write_sqlite(data: list[dict], db_path: str | None = None) -> None:
+    stored = _encrypt_records(data)
+    db = _open_accounts_db(db_path)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM accounts_store")
+        db.executemany(
+            "INSERT INTO accounts_store(pos, owner, login, payload) VALUES (?,?,?,?)",
+            [(i, str(r.get("owner") or ""), int(r["login"]) if str(r.get("login", "")).isdigit() else None,
+              json.dumps(r, ensure_ascii=False)) for i, r in enumerate(stored)],
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def migrate_to_sqlite(db_path: str | None = None) -> int:
+    """Атомарно переносит accounts.json в SQLite-таблицу accounts_store."""
+    if not os.path.exists(PATH):
+        return 0
+    with open(PATH, encoding="utf-8") as f:
+        raw = json.load(f)
+    records = _decrypt_records(raw)
+    _write_sqlite(records, db_path)
+    return len(records)
+
+
+def _read() -> list[dict]:
+    if _use_sqlite():
+        return _read_sqlite()
+    if not os.path.exists(PATH):
+        return []
+    with open(PATH, encoding="utf-8") as f:
+        data = json.load(f)
+    return _decrypt_records(data)
 
 
 def _cipher(create=True):
@@ -242,14 +331,10 @@ def save(data: list[dict]) -> None:
     JSON — а в нём пароли и привязки всех счетов, восстанавливать неоткуда.
     Переименование внутри одной папки атомарно: либо старый файл, либо новый.
     """
-    cipher = _cipher() if any(a.get("password") for a in data) else None
-    stored = []
-    for acc in data:
-        row = dict(acc)
-        password = row.get("password")
-        if password:
-            row["password"] = "enc:v1:" + cipher.encrypt(str(password).encode()).decode()
-        stored.append(row)
+    if _use_sqlite():
+        _write_sqlite(data)
+        return
+    stored = _encrypt_records(data)
     tmp = f"{PATH}.tmp"
     os.makedirs(os.path.dirname(os.path.abspath(tmp)), exist_ok=True)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

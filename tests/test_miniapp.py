@@ -5081,6 +5081,28 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(trades._multiplier, float(self.acc["multiplier"]))
         self.assertIs(trades._active_account, self.acc)
 
+    async def test_accounts_sqlite_migration_and_roundtrip(self):
+        import domain
+        db_file = str(Path(self.tmp.name) / "accounts_test.db")
+        count = accounts.migrate_to_sqlite(db_file)
+        self.assertEqual(count, 1)
+        with patch.dict(os.environ, {"ACCOUNTS_STORAGE": "sqlite", "ACCOUNTS_DB": db_file}):
+            loaded = accounts.load(1)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["password"], "never-in-api")
+            # Проверяем, что в SQLite пароль зашифрован Fernet
+            with closing(accounts._open_accounts_db(db_file)) as adb:
+                raw_payload = adb.execute("SELECT payload FROM accounts_store").fetchone()[0]
+            self.assertNotIn("never-in-api", raw_payload)
+            self.assertIn("enc:v1:", raw_payload)
+            accounts.add({**self.acc, "login": 5588, "name": "SQLITE_ACC", "strategy": "SQLITE_ACC", "password": "enc:v1:secret-pw"})
+            added = next(a for a in accounts.load(1) if int(a["login"]) == 5588)
+            self.assertEqual(added["password"], "enc:v1:secret-pw")
+        # Проверяем доменный модуль без зависимостей от aiogram
+        self.assertTrue(domain.valid_partner_link("https://exfusion.ibportal.io/auth/register?e=abc"))
+        self.assertFalse(domain.valid_partner_link("https://evil.example/auth/register?e=abc"))
+        self.assertEqual(domain.partner_link(self.db, 1), "https://exfusion.ibportal.io/auth/register?e=test-link&a=1")
+
 
 
 class LeanAiogramTests(unittest.IsolatedAsyncioTestCase):

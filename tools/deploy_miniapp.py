@@ -18,10 +18,10 @@ from urllib.parse import urljoin
 from dotenv import dotenv_values, set_key
 
 ROOT = Path("/opt/tagmarkets")
-FILES = {"accounts.py", "account_lock.py", "agent.py", "analytics.py", "bot.py", "coordination.py", "fx.py",
+FILES = {"accounts.py", "account_lock.py", "agent.py", "analytics.py", "bot.py", "coordination.py", "domain.py", "fx.py",
          "ibportal.py", "miniapp.py", "partner.py", "projects.py", "activity.py", "lists.py", "banks.py", "insights.py", "spend.py", "income.py", "backup.py", "devices.py", "push.py", "live.py", "goals.py", "friends.py", "store.py", "trades.py", "webhook_server.py", "lean.py",
          "requirements.txt", "README.md", "docs/MINIAPP.md", "docs/todo.md", "web/index.html",
-         "web/app.js", "web/style.css", "web/preview.json", "web/releases.json", "web/privacy.html",
+         "web/core.js", "web/app.js", "web/style.css", "web/preview.json", "web/releases.json", "web/privacy.html",
          "tools/deploy_miniapp.py", "tools/rollback_miniapp.py",
          "tools/audit.py", "docs/AUDIT_HOWTO.md",
          # картинки раздела «Частые вопросы» (в откате — необязательные)
