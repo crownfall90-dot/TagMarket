@@ -13,7 +13,7 @@ const haptics=androidApp?{impactOccurred:()=>buzz('impact'),notificationOccurred
 const state = {data:null, people:null, admin:null, report:null, reportError:'', priceChart:null, notifications:{items:[],unread:0}, view:'overview', login:null, period:'today', kind:'trades', offset:0, from:'', to:'', filters:{tagmarket:{period:'today',from:'',to:''},account:{period:'today',from:'',to:''}}, busy:false, currency:null};
 try{state.displayCurrency=localStorage.getItem('tag-display-currency')||'USD';}catch{state.displayCurrency='USD';}
 let generation = 0, refreshTimer, toastTimer, notificationsStarted = false, lastNotificationId = 0;
-state.projects=null;state.projectsError='';state.profile=null;state.friendProfile=null;state.friendProfileError='';state.friendId='';state.banks=null;state.banksError='';state.spend=null;state.spendError='';state.spendSpan='month';state.income=null;state.incomeError='';state.goals=null;state.friends=null;state.friendsError='';state.projectId=null;try{state.assetMode=localStorage.getItem('tag-asset-mode')||'tag';}catch{state.assetMode='tag';}state.forecast={horizon:'1m',until:'',bonus:true,selected:null,result:null,tag:null};
+state.projects=null;state.projectsError='';state.profile=null;state.friendProfile=null;state.friendProfileError='';state.friendId='';state.banks=null;state.banksError='';state.spend=null;state.spendError='';state.spendSpan='month';state.income=null;state.incomeError='';state.goals=null;state.friends=null;state.friendsError='';state.peopleError='';state._friendsAt=0;state._peopleAt=0;state._profileAt=0;state.projectId=null;try{state.assetMode=localStorage.getItem('tag-asset-mode')||'tag';}catch{state.assetMode='tag';}state.forecast={horizon:'1m',until:'',bonus:true,selected:null,result:null,tag:null};
 function displayAmount(value,cur){if(cur===state.displayCurrency)return value;const rates=state.data?.fx?.byn_per_unit;if(!rates||!rates[cur]||!rates[state.displayCurrency])return null;return Number(value)*rates[cur]/rates[state.displayCurrency];}
 function money(value, cur='USD', signed=false){if(value==null||!Number.isFinite(Number(value)))return '—';const source=cur||'USD',converted=displayAmount(Number(value),source);if(converted==null)return `${signed&&Number(value)>0?'+':''}${number(value)} ${esc(source)}`;const opts={maximumFractionDigits:2,signDisplay:signed?'exceptZero':'auto'};try{return `${source===state.displayCurrency?'':'≈ '}${new Intl.NumberFormat('ru-RU',{...opts,style:'currency',currency:state.displayCurrency||source}).format(converted)}`;}catch{return `${source===state.displayCurrency?'':'≈ '}${new Intl.NumberFormat('ru-RU',{...opts,minimumFractionDigits:2}).format(converted)} ${esc(state.displayCurrency||source)}`;}}
 function resultPair(value,cur,pct){return `<span class="result-pair ${signedClass(value)}"><b>${money(value,cur,true)}</b>${pct==null?'':`<small title="Доля от текущего вложенного капитала">${percent(pct)}</small>`}</span>`;}
@@ -921,23 +921,24 @@ async function api(path,options={}){
 async function loadReport(){const params=new URLSearchParams({period:state.period});if(state.period==='custom'){if(!state.from||!state.to)return null;params.set('from',state.from);params.set('to',state.to);}if(state.view==='tagmarket')return api(`/overview/report?${params}`);const acc=currentAccount();if(!acc)return null;state.login=acc.login;params.set('kind',state.kind);params.set('offset',state.offset);return api(`/accounts/${acc.login}/report?${params}`);}
 // Данные самого раздела сверх общих /bootstrap: отчёт, график цены, гости,
 // сервисная панель. Нужны и фоновому обновлению, и переходу между разделами
-async function viewParts(v=state.view){
+async function viewParts(v=state.view,force=false){
  // независимые запросы идут одновременно: раньше отчёт, свечи, проекты и
  // прогноз TagMarket ждали друг друга по очереди, и раздел открывался на их сумму
- const out={},jobs=[];
+ const out={},jobs=[],now=Date.now(),ttl=refreshEvery();
+ const fresh=at=>!force&&at>0&&now-at<ttl;
  if(['tagmarket','account'].includes(v))jobs.push((async()=>{try{out.report=await loadReport();out.reportError='';}catch(error){out.report=null;out.reportError=error.message;}})());
  if(v==='tagmarket'){const sonic=state.data.accounts.find(a=>/sonic|sonik/i.test(`${a.strategy||''} ${a.name||''}`));jobs.push((async()=>{out.priceChart=sonic?await api(`/accounts/${sonic.login}/candles?period=${state.period==='custom'?'week':state.period}`).catch(()=>null):null;})());}
- if(['people','tagmarket'].includes(v))jobs.push((async()=>{out.people=await api('/people');})());
+ if(['people','tagmarket'].includes(v)&&!(state.people&&fresh(state._peopleAt)))jobs.push((async()=>{try{out.people=await api('/people');out.peopleError='';out._peopleAt=Date.now();}catch(error){out.people=state.people;out.peopleError=error.message;}})());
  if(['projects','spend','income'].includes(v))jobs.push((async()=>{try{out.spend=preview?{...previewSpend(),span:v==='spend'?state.spendSpan:'month'}:await api('/spend'+(v==='spend'&&state.spendSpan==='year'?'?span=year':''));out.spendError='';}catch(error){out.spend=state.spend;out.spendError=error.message;}})());
  if(v==='projects')jobs.push((async()=>{try{out.goals=preview?previewGoals():await api('/goals');}catch(error){out.goals=state.goals;}})());
- if(['people','spend'].includes(v))jobs.push((async()=>{try{out.friends=preview?previewFriends():await api('/friends');out.friendsError='';}catch(error){out.friends=state.friends;out.friendsError=error.message;}})());
+ if(['people','spend'].includes(v)&&!(state.friends&&fresh(state._friendsAt)))jobs.push((async()=>{try{out.friends=preview?previewFriends():await api('/friends');out.friendsError='';out._friendsAt=Date.now();}catch(error){out.friends=state.friends;out.friendsError=error.message;}})());
  if(['projects','income'].includes(v))jobs.push((async()=>{try{out.income=preview?previewIncome():await api('/income');out.incomeError='';}catch(error){out.income=state.income;out.incomeError=error.message;}})());
  if(['overview','projects','banks','income'].includes(v))jobs.push((async()=>{try{out.banks=preview?previewBanks():await api('/banks');out.banksError='';}catch(error){out.banks=state.banks;out.banksError=error.message;}})());
  if(['overview','activity'].includes(v))jobs.push((async()=>{try{out.activity=preview?previewActivity(state.activityDays):await api(`/activity?days=${v==='overview'?7:state.activityDays}`);out.activityError='';}catch(error){out.activity=state.activity;out.activityError=error.message;}})());
  if(['overview','plans'].includes(v))jobs.push((async()=>{try{const [from,to]=monthBounds(state.calMonth);const [lists,events]=await Promise.all([preview?previewLists():api('/lists'),v==='plans'?(preview?previewLists():api(`/events?from=${from}&to=${to}`)):Promise.resolve(state.events)]);out.lists=lists;out.events=events;out.listsError='';}catch(error){out.lists=state.lists;out.listsError=error.message;}})());
  if(v==='projects')jobs.push((async()=>{const tag=await fetchTagForecast();if(!tag.error)out.tagStats=tag;})());
  if(['projects','project','overview','forecast'].includes(v))jobs.push((async()=>{try{out.projects=(await api('/projects')).projects;out.projectsError='';if(v==='forecast'){const [result,tag,contracts]=await Promise.all([fetchForecast(out.projects),fetchTagForecast(),fetchContractForecasts(out.projects)]);out.forecast={...state.forecast,result,tag,contracts,...await fetchForecastStart()};}}catch(error){out.projects=state.projects;out.projectsError=error.message;}})());
- if(['settings','people'].includes(v))jobs.push((async()=>{try{out.profile=preview?previewProfile():await api('/profile');}catch(error){out.profile=state.profile;}})());
+ if(['settings','people'].includes(v)&&!(state.profile&&fresh(state._profileAt)))jobs.push((async()=>{try{out.profile=preview?previewProfile():await api('/profile');out._profileAt=Date.now();}catch(error){out.profile=state.profile;}})());
  if(v==='friend')jobs.push((async()=>{try{out.friendProfile=preview?previewFriendProfile():await api('/friends/'+encodeURIComponent(state.friendId)+'/profile');out.friendProfileError='';}catch(error){out.friendProfile=null;out.friendProfileError=error.message;}})());
  if(v==='settings'&&state.data.founder)jobs.push((async()=>{out.admin=await api('/admin');})());
  await Promise.all(jobs);
@@ -949,7 +950,7 @@ async function viewParts(v=state.view){
 // Свежесть держит фоновое обновление; старше его интервала — грузим заново
 const viewCache=new Map();
 function viewKey(){return [state.view,state.login,state.projectId,state.period,state.from,state.to,state.currency,state.kind,state.offset,state.view==='activity'?state.activityDays:'',state.view==='plans'?state.calMonth:'',state.view==='spend'?state.spendSpan:'',state.view==='friend'?state.friendId:''].join('|');}
-function cacheEntry(o){return {report:o.report,reportError:o.reportError,priceChart:o.priceChart,projects:o.projects,projectsError:o.projectsError,banks:o.banks,spend:o.spend,income:o.income,goals:o.goals,friends:o.friends,activity:o.activity,lists:o.lists,events:o.events,at:Date.now()};}
+function cacheEntry(o){return {report:o.report,reportError:o.reportError,priceChart:o.priceChart,projects:o.projects,projectsError:o.projectsError,banks:o.banks,spend:o.spend,income:o.income,goals:o.goals,friends:o.friends,people:o.people,profile:o.profile,activity:o.activity,lists:o.lists,events:o.events,at:Date.now()};}
 function remember(){viewCache.set(viewKey(),cacheEntry(state));}
 function refreshEvery(){return Math.max(30,Number(state.data?.refresh_seconds)||60)*1000;}
 const VIEW_NEEDS_DATA=view=>['overview','tagmarket','activity','plans','circle','banks','spend','income','account','people','projects','project','forecast','friend','settings'].includes(view);
@@ -1004,7 +1005,7 @@ async function liveLoop(){
  let rev=-1;
  while(true){
   if(document.hidden)await new Promise(resolve=>document.addEventListener('visibilitychange',resolve,{once:true}));
-  try{const r=await api(`/live?rev=${rev}`);if(rev>=0&&r.changed?.length){viewCache.clear();clearTimeout(liveTimer);liveTimer=setTimeout(()=>refresh(true),250);}rev=r.rev;}
+  try{const r=await api(`/live?rev=${rev}`);if(rev>=0&&r.changed?.length){viewCache.clear();if(r.changed.some(c=>['friends','people','profile','settings'].includes(c))){state._friendsAt=0;state._peopleAt=0;state._profileAt=0;}clearTimeout(liveTimer);liveTimer=setTimeout(()=>refresh(true),250);}rev=r.rev;}
   catch{await new Promise(resolve=>setTimeout(resolve,5000));}
  }
 }
@@ -1015,12 +1016,11 @@ async function refresh(quiet=false){
  state.busy=true;document.body.classList.add('is-loading');const gen=++generation;
  try{
  const data=await api('/bootstrap');if(gen!==generation)return;state.data=data;state.circle=null;lastOkAt=Date.now();setOffline(false);startLive();state.displayCurrency=data.display_currency||state.displayCurrency;$('#display-currency').value=state.displayCurrency;syncCurrencyUi();scheduleRefresh();
-  const parts=await viewParts();
-  const notifications=await api('/notifications').catch(()=>state.notifications);
+  const [parts,notifications]=await Promise.all([viewParts(state.view,!quiet),api('/notifications').catch(()=>state.notifications)]);
   if(gen!==generation)return;
   // явное обновление (кнопка, сохранение, отзыв гостя) — данные могли
   // измениться везде, запомненное в других разделах больше не верно
-  if(!quiet)viewCache.clear();
+  if(!quiet){viewCache.clear();state._friendsAt=parts._friendsAt||0;state._peopleAt=parts._peopleAt||0;state._profileAt=parts._profileAt||0;}
   Object.assign(state,parts);remember();
   state.notifications=notifications;updateNotificationBadge();
   const newest=notifications.items?.[0];
@@ -1046,6 +1046,8 @@ function applyCached(next,cached){
  if(cached&&['projects','income'].includes(next))state.income=cached.income??state.income;
  if(cached&&next==='projects')state.goals=cached.goals??state.goals;
  if(cached&&['people','spend'].includes(next))state.friends=cached.friends??state.friends;
+ if(cached&&['people','tagmarket'].includes(next))state.people=cached.people??state.people;
+ if(cached&&['settings','people'].includes(next))state.profile=cached.profile??state.profile;
  if(cached&&['overview','projects','banks','income'].includes(next))state.banks=cached.banks??state.banks;
  if(cached&&['projects','spend'].includes(next))state.spend=cached.spend??state.spend;
  if(cached&&['overview','activity','plans'].includes(next)){state.activity=cached.activity??state.activity;state.lists=cached.lists??state.lists;state.events=cached.events??state.events;}
@@ -1473,12 +1475,12 @@ function myProfileCard(){
 function peopleView(){
  const p=state.people,d=state.friends,list=(d?.friends||[]).filter(f=>!f.former);
  const hero=secHero('people','Мои друзья',list.length?esc(countLabel(list.length,['друг','друга','друзей'])):'Пригласите по ссылке — у каждого свой Platformer');
- if(!p)return hero+skeleton('list',2);
  let body;
  if(!d)body=state.friendsError?notice(state.friendsError,true):skeleton('list',2);
  else if(!d.friends.length)body=`<section class="friends-empty" data-ui-key="friends-empty"><span class="empty-orb">${icon('people')}</span><b>Здесь будут ваши друзья</b><p>Пригласите близких или коллег — у каждого свой личный Platformer. Общие траты можно делить поровну прямо при добавлении траты.</p></section>`;
  else body=`<section class="friends-block" data-ui-key="friends"><div class="friend-list">${d.friends.map(friendRow).join('')}</div></section>`;
- return hero+myProfileCard()+body+inviteCard(p);
+ const invite=p?inviteCard(p):(state.peopleError?notice(state.peopleError,true):skeleton('list',1));
+ return hero+myProfileCard()+body+invite;
 }
 function friendProjectRow(x){return `<div class="fp-row"><span class="fp-body"><b>${esc(x.name)}</b><small>${x.rate_percent?`${esc(number(x.rate_percent))}% за ${esc(PROJECT_PERIODS[x.period]||'период')}`:'доход фиксированной суммой'}</small></span><b>${esc(projectMoney(x.amount,x.currency))}</b></div>`;}
 function friendGoalRow(g){const pc=Math.round((g.progress||0)*100);return `<div class="fp-goal"><div class="fp-goal-top"><span>${esc(g.emoji||'🎯')} <b>${esc(g.title)}</b></span><small>${g.done?'Готово':pc+'%'}</small></div><div class="fp-bar"><i style="--w:${pc}%"></i></div><small class="muted">${esc(bankMoney(g.saved,g.currency))} из ${esc(bankMoney(g.target,g.currency))}</small></div>`;}

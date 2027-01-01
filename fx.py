@@ -21,7 +21,7 @@ REQUIRED = ("USD", "RUB")
 PROVIDER_TIMEOUT = 4        # сек на один онлайн-источник: не задерживаем Mini App
 FRESH_TTL = 3600            # курс основного источника держим час
 FALLBACK_TTL = 300          # резервный/устаревший — быстро возвращаемся на MYFIN
-FAILURE_TTL = 60            # оба источника лежат — не долбим их при каждом запросе
+FAILURE_TTL = 300           # оба источника лежат — не долбим их при каждом запросе
 RATE_DATE_PAST = timedelta(days=7)     # выходные и праздники НБРБ
 RATE_DATE_FUTURE = timedelta(days=3)   # НБРБ публикует курс на следующий день
 STORE_KEY = "fx:last_good"
@@ -133,6 +133,7 @@ class FxService:
         self.snapshot = None       # последний успешный снимок (в памяти)
         self.valid_until = 0.0
         self._lock = asyncio.Lock()
+        self._refresh_task = None
 
     @staticmethod
     def _stored(db):
@@ -164,8 +165,8 @@ class FxService:
             logging.warning("FX provider %s unavailable: %s", name, type(exc).__name__)
             return None
 
-    async def get(self, db=None):
-        """Единый снимок: {rates, provider, updated_at, rate_date, stale}."""
+    async def _refresh(self, db=None):
+        """Обновить снимок в фоне или синхронно под self._lock."""
         async with self._lock:
             now = self.clock()
             if self.snapshot and now < self.valid_until:
@@ -189,6 +190,34 @@ class FxService:
             self.snapshot = {**last, "stale": True, "provider": "cache"}
             self.valid_until = now + FAILURE_TTL
             return dict(self.snapshot)
+
+    def _schedule_refresh(self, db=None):
+        if self._refresh_task and not self._refresh_task.done():
+            return
+        async def _runner():
+            try:
+                await self._refresh(db)
+            except Exception:
+                pass
+        self._refresh_task = asyncio.create_task(_runner())
+
+    async def get(self, db=None, *, stale_ok: bool = False):
+        """Единый снимок: {rates, provider, updated_at, rate_date, stale}.
+
+        При stale_ok=True просроченный или сохранённый снимок отдаётся мгновенно,
+        а обновление запускается в фоне (не блокирует загрузку Mini App на 8 сек).
+        """
+        now = self.clock()
+        if self.snapshot and now < self.valid_until:
+            return dict(self.snapshot)
+        if stale_ok:
+            last = self.snapshot or self._stored(db)
+            if last:
+                if not self.snapshot:
+                    self.snapshot = {**last, "stale": True, "provider": last.get("provider", "cache")}
+                self._schedule_refresh(db)
+                return {**last, "stale": True}
+        return await self._refresh(db)
 
 
 service = FxService()

@@ -980,13 +980,14 @@ def bcast_menu(db) -> tuple[str, InlineKeyboardMarkup]:
 
 def guests_of(db, owner) -> list[tuple[str, str]]:
     """Кого владелец пустил по своим ссылкам: [(uid, имя)], активных сейчас."""
-    out = []
-    for key in kv_keys(db, "guest:%"):
-        uid = key.split(":", 1)[1]
-        if kv_get(db, key) != "1" or str(kv_get(db, f"guest_by:{uid}")) != str(owner):
-            continue
-        out.append((uid, kv_get(db, f"guest_name:{uid}") or uid))
-    return out
+    owner = str(owner)
+    active = {k.split(":", 1)[1] for k, v in partner.kv_prefix(db, "guest:").items() if v == "1"}
+    by_raw = partner.kv_prefix(db, "guest_by:")
+    uids = [k.split(":", 1)[1] for k, v in by_raw.items() if str(v) == owner and k.split(":", 1)[1] in active]
+    if not uids:
+        return []
+    names = partner.kv_get_many(db, [f"guest_name:{uid}" for uid in uids])
+    return [(uid, names.get(f"guest_name:{uid}") or uid) for uid in uids]
 
 
 def guests_view(db, owner) -> tuple[str, InlineKeyboardMarkup]:

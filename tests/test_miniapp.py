@@ -610,6 +610,28 @@ class FxServiceTests(unittest.IsolatedAsyncioTestCase):
         back = await service.get()                                   # авто-возврат на MYFIN
         self.assertEqual((back["provider"], back["stale"], back["rates"]["USD"]), ("myfin", False, 3.1))
 
+    async def test_stale_ok_returns_immediately_and_refreshes_in_background(self):
+        now = [0.0]
+        async def slow_myfin():
+            await asyncio.sleep(0.3)
+            return ({**GOOD, "USD": 3.2}, None)
+        service, calls = make_fx((GOOD, None), ValueError("down"), clock=lambda: now[0])
+        first = await service.get()
+        self.assertEqual(first["rates"]["USD"], GOOD["USD"])
+        service.providers = (("myfin", lambda s: slow_myfin()), ("nbrb", lambda s: slow_myfin()))
+        service.timeout = 1.0
+        now[0] += fx.FRESH_TTL + 1
+        t0 = time.monotonic()
+        stale = await service.get(stale_ok=True)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.1)
+        self.assertTrue(stale["stale"])
+        self.assertEqual(stale["rates"]["USD"], GOOD["USD"])
+        await asyncio.sleep(0.45)
+        fresh = await service.get(stale_ok=True)
+        self.assertFalse(fresh["stale"])
+        self.assertEqual(fresh["rates"]["USD"], 3.2)
+
     async def test_fallback_is_retried_on_myfin_soon(self):
         now = [0.0]
         state = {"ok": False}
@@ -3122,12 +3144,20 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((home["fx"]["provider"], home["fx"]["stale"]), ("myfin", False))
             service.valid_until = 0
             state["myfin"] = ValueError("down")
+            stale_home = await (await self.call("GET", "/api/bootstrap")).json()
+            self.assertTrue(stale_home["fx"]["stale"])
+            if service._refresh_task:
+                await service._refresh_task
             fallback = await (await self.call("GET", "/api/bootstrap")).json()
             self.assertEqual((fallback["fx"]["provider"], fallback["fx"]["stale"], fallback["fx_error"]), ("nbrb", False, ""))
             self.assertEqual(fallback["totals"], home["totals"])
             self.assertEqual(fallback["display_currency"], "RUB")    # выбор пользователя не сброшен
             service.valid_until = 0
             service.providers = (service.providers[0], ("nbrb", AsyncMock(side_effect=ValueError("down"))))
+            stale_fb = await (await self.call("GET", "/api/bootstrap")).json()
+            self.assertTrue(stale_fb["fx"]["stale"])
+            if service._refresh_task:
+                await service._refresh_task
             cached = await (await self.call("GET", "/api/bootstrap")).json()
             self.assertEqual((cached["fx"]["provider"], cached["fx"]["stale"]), ("cache", True))
             self.assertEqual(cached["totals"], home["totals"])

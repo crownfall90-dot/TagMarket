@@ -51,25 +51,44 @@ def name(db, uid):
     return (partner.kv_get(db, f"user_name:{uid}") or partner.kv_get(db, f"guest_name:{uid}") or "Друг").strip()
 
 
-def _guests(db, host):
-    out = []
-    for key in partner.kv_keys(db, "guest:%"):
+def _guest_index(db) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """Индекс активных гостей за 2 индексированных запроса вместо 1+2N."""
+    active = {k.split(":", 1)[1] for k, v in partner.kv_prefix(db, "guest:").items() if v == "1"}
+    by_raw = partner.kv_prefix(db, "guest_by:")
+    host_of: dict[str, str] = {}
+    guests_of: dict[str, set[str]] = {}
+    for key, host in by_raw.items():
         uid = key.split(":", 1)[1]
-        if partner.kv_get(db, key) == "1" and str(partner.kv_get(db, f"guest_by:{uid}")) == str(host):
-            out.append(uid)
-    return out
+        if uid not in active or not host:
+            continue
+        host_s = str(host)
+        host_of[uid] = host_s
+        guests_of.setdefault(host_s, set()).add(uid)
+    return host_of, guests_of
+
+
+def _circle_from_index(uid: str, host_of: dict[str, str], guests_of: dict[str, set[str]]) -> list[str]:
+    people = set(guests_of.get(uid, ()))
+    host = host_of.get(uid)
+    if host:
+        people.add(host)
+        people.update(guests_of.get(host, ()))
+    people.discard(uid)
+    return sorted(people)
+
+
+def _names_map(db, uids) -> dict[str, str]:
+    unique = sorted({str(u) for u in uids if u})
+    if not unique:
+        return {}
+    kv = partner.kv_get_many(db, [f"user_name:{u}" for u in unique] + [f"guest_name:{u}" for u in unique])
+    return {u: (kv.get(f"user_name:{u}") or kv.get(f"guest_name:{u}") or "Друг").strip() for u in unique}
 
 
 def circle(db, uid) -> list[str]:
     """Друзья uid: пригласивший, приглашённые им и приглашённые мной; без самого uid."""
-    uid = str(uid)
-    people = set(_guests(db, uid))
-    host = partner.kv_get(db, f"guest_by:{uid}")
-    if host and partner.kv_get(db, f"guest:{uid}") == "1":
-        people.add(str(host))
-        people.update(_guests(db, host))
-    people.discard(uid)
-    return sorted(people)
+    host_of, guests_of = _guest_index(db)
+    return _circle_from_index(str(uid), host_of, guests_of)
 
 
 def is_friend(db, uid, other) -> bool:
@@ -78,28 +97,37 @@ def is_friend(db, uid, other) -> bool:
 
 # ── общие траты ──────────────────────────────────────────────────────────
 
-def _split_row(db, r, viewer):
-    members = json.loads(r[7])
+def _split_row_fast(r, members, viewer: str, names: dict[str, str]):
+    payer = r[6]
     return {"id": r[0], "created_by": r[1], "kind": r[2], "title": r[3], "amount": r[4] / 100, "currency": r[5],
-            "payer": r[6], "payer_name": "Вы" if r[6] == str(viewer) else name(db, r[6]),
-            "members": [{"id": m, "name": "Вы" if m == str(viewer) else name(db, m)} for m in members],
+            "payer": payer, "payer_name": "Вы" if payer == viewer else names.get(payer, "Друг"),
+            "members": [{"id": m, "name": "Вы" if m == viewer else names.get(m, "Друг")} for m in members],
             "share": round(r[4] / len(members) / 100, 2) if r[2] == "expense" else r[4] / 100,
-            "day": r[8], "mine": r[1] == str(viewer)}
+            "day": r[8], "mine": r[1] == viewer}
 
 
-def _visible(db, viewer):
+def _visible_parsed(db, viewer: str):
     viewer = str(viewer)
     rows = db.execute("SELECT id,created_by,kind,title,amount_cents,currency,payer,members,day,created_at FROM split_items "
                       "ORDER BY day DESC, created_at DESC").fetchall()
-    return [r for r in rows if r[6] == viewer or viewer in json.loads(r[7])]
+    out = []
+    for r in rows:
+        members = json.loads(r[7])
+        if r[6] == viewer or viewer in members:
+            out.append((r, members))
+    return out
 
 
-def balances(rows, viewer):
+def _visible(db, viewer):
+    return [r for r, _ in _visible_parsed(db, viewer)]
+
+
+def _balances_parsed(parsed_rows, viewer: str):
     """{друг: {валюта: сумма}}: плюс — друг должен мне, минус — я ему."""
     viewer = str(viewer)
     out = {}
-    for r in rows:
-        members, payer, cents, cur = json.loads(r[7]), r[6], r[4], r[5]
+    for r, members in parsed_rows:
+        payer, cents, cur = r[6], r[4], r[5]
         share = cents / len(members)
         for m in members:
             if m == payer:
@@ -113,6 +141,11 @@ def balances(rows, viewer):
             bucket = out.setdefault(other, {})
             bucket[cur] = bucket.get(cur, 0) + sign * share
     return {who: {cur: round(v / 100, 2) for cur, v in d.items() if abs(v) >= 0.5} for who, d in out.items()}
+
+
+def balances(rows, viewer):
+    """{друг: {валюта: сумма}}: плюс — друг должен мне, минус — я ему."""
+    return _balances_parsed([(r, json.loads(r[7])) for r in rows], viewer)
 
 
 def add_split(db, viewer, data):
@@ -174,19 +207,32 @@ def delete_split(db, viewer, item_id):
 
 def overview(db, viewer):
     viewer = str(viewer)
-    friends = circle(db, viewer)
-    rows = _visible(db, viewer)
-    owed = balances(rows, viewer)
+    host_of, guests_of = _guest_index(db)
+    friends = _circle_from_index(viewer, host_of, guests_of)
+    parsed = _visible_parsed(db, viewer)
+    owed = _balances_parsed(parsed, viewer)
+    former = [f for f, bal in owed.items() if f not in friends and bal]
+    top_splits = parsed[:100]
+    needed_uids = set(friends) | set(former)
+    for r, members in top_splits:
+        needed_uids.add(r[6])
+        needed_uids.update(members)
+    needed_uids.discard(viewer)
+    names = _names_map(db, needed_uids)
+    prof_kv = partner.kv_get_many(db, [f"profile:{f}" for f in friends])
     people = []
     for f in friends:
-        people.append({"id": f, "name": name(db, f), "balance": owed.get(f, {})})
+        try:
+            raw = json.loads(prof_kv.get(f"profile:{f}") or "{}")
+            is_pub = isinstance(raw, dict) and raw.get("public") is True
+        except (TypeError, ValueError):
+            is_pub = False
+        people.append({"id": f, "name": names.get(f, "Друг"), "balance": owed.get(f, {}), "public": is_pub})
     # бывшие друзья с незакрытым долгом тоже видны — иначе долг пропадает молча
-    for f, bal in owed.items():
-        if f not in friends and bal:
-            people.append({"id": f, "name": name(db, f), "balance": bal, "former": True})
-    for person in people:
-        person["public"] = bool(not person.get("former") and profile(db, person["id"])["public"])
-    return {"me": viewer, "friends": people, "split": [_split_row(db, r, viewer) for r in rows[:100]],
+    for f in former:
+        people.append({"id": f, "name": names.get(f, "Друг"), "balance": owed[f], "former": True, "public": False})
+    return {"me": viewer, "friends": people,
+            "split": [_split_row_fast(r, members, viewer, names) for r, members in top_splits],
             "currencies": list(CURRENCIES)}
 
 

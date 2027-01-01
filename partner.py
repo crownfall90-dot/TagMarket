@@ -792,6 +792,28 @@ def kv_get(db, key, default=None):
     return row[0] if row else default
 
 
+def kv_get_many(db, keys) -> dict[str, str]:
+    """Пакетное чтение набора ключей через PRIMARY KEY индекс (без N+1)."""
+    unique = list(dict.fromkeys(str(k) for k in keys if k))
+    if not unique:
+        return {}
+    out: dict[str, str] = {}
+    for i in range(0, len(unique), 500):
+        chunk = unique[i:i + 500]
+        marks = ",".join("?" for _ in chunk)
+        for k, v in db.execute(f"SELECT key, value FROM kv WHERE key IN ({marks})", chunk).fetchall():
+            out[k] = v
+    return out
+
+
+def kv_prefix(db, prefix: str) -> dict[str, str]:
+    """Все пары (key, value) с точным префиксом через диапазон PRIMARY KEY."""
+    if not prefix:
+        return dict(db.execute("SELECT key, value FROM kv").fetchall())
+    end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+    return dict(db.execute("SELECT key, value FROM kv WHERE key >= ? AND key < ?", (prefix, end)).fetchall())
+
+
 # События кабинета. TRADE_CLOSED здесь — не наши сделки, а доход с сети: чужой
 # счёт закрыл сделку, и партнёру капнула доля. Таких событий много и они мелкие
 # (бывает 0.06 USD), поэтому их не шлём поштучно, а копим на дневную сводку.

@@ -59,8 +59,12 @@ _broadcast_active = set()
 
 
 async def fx_snapshot(db=None):
-    """Единый снимок курсов (MYFIN -> НБРБ -> последний сохранённый)."""
-    return await fx.service.get(db)
+    """Единый снимок курсов (MYFIN -> НБРБ -> последний сохранённый).
+
+    Отдаёт сохранённый курс мгновенно (stale-while-revalidate), чтобы Mini App
+    не зависал на 8 секунд при таймаутах внешних провайдеров.
+    """
+    return await fx.service.get(db, stale_ok=True)
 
 
 def usd_factor(currency, byn_per_unit):
@@ -1085,11 +1089,22 @@ def _change_account(uid, login, method, data, db=None):
 async def people(request):
     uid, _ = authorize(request)
     db = request.app[DB_KEY]
-    guests = [{"id": guest, "name": name, "since": logic.when_joined(db, guest),
+    guest_rows = logic.guests_of(db, uid)
+    since_kv = partner.kv_get_many(db, [f"guest_since:{g}" for g, _ in guest_rows])
+
+    def _joined(guest_id):
+        raw = since_kv.get(f"guest_since:{guest_id}") or ""
+        try:
+            d = trades.local(datetime.fromisoformat(raw))
+        except ValueError:
+            return raw[:10]
+        return f"{d:%d.%m.%Y} в {d:%H:%M}"
+
+    guests = [{"id": guest, "name": name, "since": _joined(guest),
                "accounts": [{"login": a["login"], "name": a.get("strategy") or a["name"],
                              "shared": str(a.get("shared_by", "")) == uid and a.get("shared_origin") != "inferred"}
                             for a in accounts.load(guest)]}
-              for guest, name in logic.guests_of(db, uid)]
+              for guest, name in guest_rows]
     username = os.getenv("TELEGRAM_BOT_USERNAME", "tagmarketgold_bot")
     partner_url = logic.partner_link(db, uid)
     link = logic.invite_link(username, logic.invite_personal(db, uid)) if partner_url else None
