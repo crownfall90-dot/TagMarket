@@ -542,26 +542,29 @@ def report_timeline(chart, since, until, state=None, rows=(), retained_from=None
             day = row["time"].date()
             after[day] = after.get(day, 0) + row["net"]
     balance = state.get("balance") if synced else None
-    result = []
+    n_days = (end - start).days + 1
     if balance is not None and synced and end >= history_from:
         cursor = synced.date()
         # Walk back through retained raw operations, not net-income/fee estimates.
         while cursor > end:
             balance -= after.get(cursor, 0)
             cursor -= timedelta(days=1)
+        deltas = [after.get(start + timedelta(days=i), 0.0) for i in range(n_days)]
+        balances = analytics.reconstruct_timeline(
+            deltas,
+            float(balance),
+            (min(end, synced.date()) - start).days,
+            (history_from - start).days,
+            (synced.date() - start).days,
+        )
     else:
-        balance = None
-    day = end
-    while day >= start:
-        known = synced and history_from <= day <= synced.date() and balance is not None and balance >= 0
-        key = day.isoformat()
-        result.append({"day": key, "value": chart.get(key, 0), "balance": round(balance, 2) if known else None})
-        if balance is not None:
-            balance -= after.get(day, 0)
-        if day == date.min:
-            break
-        day -= timedelta(days=1)
-    return list(reversed(result))
+        balances = [None] * n_days
+    return [
+        {"day": (key := (start + timedelta(days=i)).isoformat()),
+         "value": chart.get(key, 0),
+         "balance": balances[i]}
+        for i in range(n_days)
+    ]
 
 
 def retained_history_start(db, login):

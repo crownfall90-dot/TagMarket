@@ -437,8 +437,9 @@ class AgentQuietnessTests(unittest.TestCase):
             return {"login": 2, "deals": [], "balance": 10.0}
 
         with ExitStack() as stack:
-            stack.enter_context(patch.multiple(agent, TOKEN="agent-test", AUTO_UPDATE=False))
+            stack.enter_context(patch.multiple(agent, TOKEN="agent-test", AUTO_UPDATE=False, _holding_lease=False))
             stack.enter_context(patch.object(agent, "only_one_copy"))
+            stack.enter_context(patch.object(agent, "_install_shutdown_handlers"))
             stack.enter_context(patch.object(agent, "_run_quietly"))
             stack.enter_context(patch.object(agent, "_touch_beat"))
             stack.enter_context(patch.object(agent, "sync_env"))

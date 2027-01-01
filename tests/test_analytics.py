@@ -68,6 +68,12 @@ class AnalyticsMathTests(unittest.TestCase):
         lagging = analytics.goal_pace(saved=2000, target=5000, months_left=6, monthly_contributions=[400, 500, 600])
         self.assertFalse(lagging["on_track"])
 
+    def test_reconstruct_timeline_walks_backward_and_masks_unknown(self):
+        out = analytics.reconstruct_timeline([0.0, 10.0, -5.0, 10.0], 115.0, 3, 1, 3)
+        self.assertEqual(out, [None, 110.0, 105.0, 115.0])
+        self.assertEqual(analytics.reconstruct_timeline([], 100.0, 0, 0, 0), [])
+        self.assertEqual(analytics.reconstruct_timeline([1.0, 2.0], 100.0, -1, 0, 1), [None, None])
+
     def test_tag_forecast_includes_geometric_return_bands_and_risk(self):
         start = date(2026, 10, 1)
         days = [{"day": (start - timedelta(days=10 - i)).isoformat(),

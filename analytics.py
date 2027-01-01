@@ -39,6 +39,14 @@ class MathEngine(Protocol):
     ) -> dict | None: ...
     def detect_anomalies_mad(self, values: Sequence[float], threshold: float) -> list[int]: ...
     def ewma(self, values: Sequence[float], alpha: float) -> list[float]: ...
+    def reconstruct_timeline(
+        self,
+        daily_deltas: Sequence[float],
+        anchor_balance: float,
+        anchor_offset: int,
+        known_start: int,
+        known_end: int,
+    ) -> list[float | None]: ...
 
 
 def _finite_returns(values: Sequence[float]) -> list[float]:
@@ -238,6 +246,31 @@ class PythonMathEngine:
             out.append(v if not out else alpha * v + (1.0 - alpha) * out[-1])
         return out
 
+    def reconstruct_timeline(
+        self,
+        daily_deltas: Sequence[float],
+        anchor_balance: float,
+        anchor_offset: int,
+        known_start: int,
+        known_end: int,
+    ) -> list[float | None]:
+        n = len(daily_deltas)
+        if n == 0:
+            return []
+        if not math.isfinite(anchor_balance) or anchor_offset > n - 1:
+            return [None] * n
+        out: list[float | None] = [None] * n
+        bal = float(anchor_balance)
+        for idx in range(n - 1, -1, -1):
+            if idx > anchor_offset:
+                continue
+            if known_start <= idx <= known_end and bal >= 0.0:
+                out[idx] = round(bal, 2)
+            delta = daily_deltas[idx]
+            if math.isfinite(delta):
+                bal -= delta
+        return out
+
 
 class _RustMathEngineAdapter:
     """Адаптер над скомпилированным PyO3-модулем ``platformer_core``."""
@@ -273,6 +306,32 @@ class _RustMathEngineAdapter:
 
     def ewma(self, values: Sequence[float], alpha: float) -> list[float]:
         return list(self._mod.ewma([float(v) for v in values], float(alpha)))
+
+    def reconstruct_timeline(
+        self,
+        daily_deltas: Sequence[float],
+        anchor_balance: float,
+        anchor_offset: int,
+        known_start: int,
+        known_end: int,
+    ) -> list[float | None]:
+        fn = getattr(self._mod, "reconstruct_timeline", None)
+        if fn is None:
+            return _PYTHON_FALLBACK.reconstruct_timeline(
+                daily_deltas, anchor_balance, anchor_offset, known_start, known_end
+            )
+        return list(
+            fn(
+                [float(d) for d in daily_deltas],
+                float(anchor_balance),
+                int(anchor_offset),
+                int(known_start),
+                int(known_end),
+            )
+        )
+
+
+_PYTHON_FALLBACK = PythonMathEngine()
 
 
 def _select_engine() -> MathEngine:
@@ -443,6 +502,21 @@ def ewma(
 ) -> list[float]:
     """Экспоненциально взвешенное сглаживание временного ряда."""
     return (engine or ENGINE).ewma(series, alpha)
+
+
+def reconstruct_timeline(
+    daily_deltas: Sequence[float],
+    anchor_balance: float,
+    anchor_offset: int,
+    known_start: int,
+    known_end: int,
+    *,
+    engine: MathEngine | None = None,
+) -> list[float | None]:
+    """Восстановление дневных балансов назад от даты синхронизации (Rust/Python)."""
+    return (engine or ENGINE).reconstruct_timeline(
+        daily_deltas, anchor_balance, anchor_offset, known_start, known_end
+    )
 
 
 def goal_pace(

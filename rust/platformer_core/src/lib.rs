@@ -309,6 +309,49 @@ pub fn detect_anomalies_mad(values: &[f64], threshold: f64) -> Vec<usize> {
         .collect()
 }
 
+/// Reconstruct daily balances walking backward from `anchor_offset` (synced day).
+///
+/// Indices are days since `start` (`0..num_days`). Returns `Some(balance)` when
+/// the day lies within `[known_start, known_end]` and balance >= 0, else `None`.
+pub fn reconstruct_timeline(
+    daily_deltas: &[f64],
+    anchor_balance: f64,
+    anchor_offset: i64,
+    known_start: i64,
+    known_end: i64,
+) -> Vec<Option<f64>> {
+    let n = daily_deltas.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if !anchor_balance.is_finite() {
+        return vec![None; n];
+    }
+    let end_idx = (n as i64) - 1;
+    let mut bal = anchor_balance;
+    // Walk back from anchor_offset down to end_idx if synced day is after the window
+    if anchor_offset > end_idx {
+        // deltas beyond the window are already folded into anchor_balance by the caller
+        return vec![None; n];
+    }
+    let mut out = vec![None; n];
+    for idx in (0..n).rev() {
+        let day_off = idx as i64;
+        if day_off > anchor_offset {
+            continue;
+        }
+        let known = day_off >= known_start && day_off <= known_end && bal >= 0.0;
+        if known {
+            out[idx] = Some((bal * 100.0).round() / 100.0);
+        }
+        let delta = daily_deltas[idx];
+        if delta.is_finite() {
+            bal -= delta;
+        }
+    }
+    out
+}
+
 /// Exponentially Weighted Moving Average.
 pub fn ewma(values: &[f64], alpha: f64) -> Vec<f64> {
     if !(0.0 < alpha && alpha <= 1.0) {
@@ -380,6 +423,17 @@ mod py_bindings {
         ewma(&values, alpha)
     }
 
+    #[pyfunction(name = "reconstruct_timeline")]
+    fn py_reconstruct_timeline(
+        daily_deltas: Vec<f64>,
+        anchor_balance: f64,
+        anchor_offset: i64,
+        known_start: i64,
+        known_end: i64,
+    ) -> Vec<Option<f64>> {
+        reconstruct_timeline(&daily_deltas, anchor_balance, anchor_offset, known_start, known_end)
+    }
+
     #[pymodule]
     fn platformer_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(py_twr, m)?)?;
@@ -388,6 +442,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(py_monte_carlo_multipliers, m)?)?;
         m.add_function(wrap_pyfunction!(py_detect_anomalies_mad, m)?)?;
         m.add_function(wrap_pyfunction!(py_ewma, m)?)?;
+        m.add_function(wrap_pyfunction!(py_reconstruct_timeline, m)?)?;
         Ok(())
     }
 }
@@ -435,5 +490,13 @@ mod tests {
     fn ewma_smooths_series() {
         let out = ewma(&[100.0, 200.0], 0.5);
         assert_eq!(out, vec![100.0, 150.0]);
+    }
+
+    #[test]
+    fn reconstruct_timeline_walks_backward_and_masks_unknown() {
+        // days 0..4, anchor at day 3 with balance 115.0; deltas: [0, 10, -5, 10]
+        // day 3: 115.0 -> subtract 10 => day 2: 105.0 -> subtract (-5) => day 1: 110.0 -> subtract 10 => day 0: 100.0
+        let out = reconstruct_timeline(&[0.0, 10.0, -5.0, 10.0], 115.0, 3, 1, 3);
+        assert_eq!(out, vec![None, Some(110.0), Some(105.0), Some(115.0)]);
     }
 }
